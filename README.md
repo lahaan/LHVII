@@ -1,3 +1,76 @@
+# LHVII: VIctory on an RX 6900 XT and a Ryzen 7 3700X
+
+[codec-d/cool_fox](https://github.com/DoubleGhosty/cool_fox) at f4b48ad (a fork
+of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
+runs an Xbox Series title natively on Windows from files the user supplies),
+with changes made while tuning it for one PC that is slower than the ones the
+forks were written on.
+
+**This repository contains no game files, code or assets.** You need your own
+copy of the game. It is not affiliated with or endorsed by the game's developer
+or publisher.
+
+## Where it stands on this PC (2026-11-26)
+
+One machine only: Windows 11, Ryzen 7 3700X, 32 GB RAM, Radeon RX 6900 XT
+16 GB (resizable BAR on), Series S profile, ray tracing off. Measured from one
+save point with scripted input; the full account is in
+[docs/local-6900xt.md](docs/local-6900xt.md).
+
+| | |
+|---|---|
+| Steady stretch in the world | 16.5-18.5 fps (about 57 ms a frame) |
+| While the title streams | 7-13 fps |
+| Memory | 28-30 GB of private memory (a page file of 48-64 GB is needed with 32 GB of RAM), 11-12 GB of the card's |
+| What sets the frame | the one thread that prepares and sends submissions: about 43 ms of its own work a frame, in about 30 submissions. The card is not the limit. |
+
+What moved the numbers here:
+
+| Change | Effect |
+|---|---|
+| `card_dirty` asks only the copies touched since it last asked (`shadow.rs`; `VICTORY_CARD_TOUCHED=0`: as before) | steady stretch about 15.0 to 16.9 fps |
+| `VICTORY_ASYNC_SUBMIT=1` | steady stretch the same; the busy end of the test 10-12 to 12.8-15 fps |
+| `VICTORY_LEVELS_ON_DEMAND=0` on a 16 GB card | streaming stretch 2-9 to 7-13 fps; card memory 13.7-14.2 to 11-12 GB; no passes left waiting for room |
+
+What did not, on this PC:
+
+- `VICTORY_THIN=1` loses the GPU device 12-29 s into the world in every run: a
+  race between its translating threads (one thread: no loss, but slower).
+- Resizable BAR (`VICTORY_WINDOWS_BAR_MB`, `VICTORY_SEND_BAR`), thread
+  affinity, a longer guard rest (worse), spinning helper threads, earlier heap
+  sync rounds, `VICTORY_INPLACE`, `-Fast`, whole-program optimisation for Zen 2.
+- The texture size cap of VIctory-Belobug-AMD (`VICTORY_TEXTURE_MAX=auto`,
+  ported, off by default): no gain once levels-on-demand is off.
+- Renderer port 2 of avatarmanz/VIctory-7900XTX (`VICTORY_PORT_DESCRIPTORS=1`,
+  back-ported, off by default): all six stores patch and it runs, with no gain,
+  and its fallback finds 150-380 view records a frame that no store told of.
+- avatarmanz/VIctory-7900XTX main (2de9980) as a whole lost the device in both
+  runs here, 31 s and 47 s into the world.
+- The title's own settings file (async compute, transfer queues, LOD scales):
+  no effect on submissions or list calls.
+
+Known faults: about one run in ten dies with an access violation in
+`amdxc64.dll` under `HostHeap::copy_to`; the sampling profiler
+(`VICTORY_PROFILE`) crashed a run once.
+
+### Running it here
+
+```powershell
+$env:RUSTFLAGS='-Ctarget-cpu=znver2'
+cargo build --locked --profile zen2 -p victory --features diagnostics
+copy local\play.ps1 ..         # the launcher runs from the folder above
+..\play.ps1                    # Series S, the measured settings
+..\play.ps1 -PinSubmit         # also keeps the submitting thread on one core
+```
+
+The launcher looks beside itself for this checkout as `cool_fox-main` and for
+the dump as `victory` (here both are in `D:\LEONIDA`); `-PinSubmit` also needs
+`tools\pin.exe` there, which is not in the repository.
+
+Everything below is the README of the fork this is built on, as it was.
+
+---
+
 # VIctory on an RX 7900 XTX
 
 ## Run the codec_d Windows build
@@ -121,6 +194,10 @@ commits taken from elsewhere name the commit and its author.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- For LHVII: **codec_d**'s cool_fox, the tree this starts from;
+  **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**,
+  renderer port 2; **Belobug/VIctory-Belobug-AMD** and `VIctory-vitesse`, the
+  texture size cap.
 
 ## License
 
