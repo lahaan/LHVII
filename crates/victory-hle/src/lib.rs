@@ -28,6 +28,10 @@ pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+/// Renderer port #2's switch and marks, for the launcher.
+/// (Local back-port (2026-11-26) of avatarmanz/VIctory-7900XTX renderer port 2.)
+#[cfg(windows)]
+pub use victory_gpu::port_descriptors;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

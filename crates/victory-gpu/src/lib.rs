@@ -43,6 +43,9 @@ mod host;
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+// Local back-port (2026-11-26) of avatarmanz/VIctory-7900XTX renderer port 2.
+#[cfg(windows)]
+pub mod port_descriptors;
 #[cfg(windows)]
 mod land;
 pub mod list;

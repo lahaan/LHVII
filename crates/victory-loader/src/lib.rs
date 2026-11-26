@@ -24,6 +24,9 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+// Local back-port (2026-11-26) of avatarmanz/VIctory-7900XTX renderer port 2.
+#[cfg(windows)]
+pub mod descriptor_sites;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;

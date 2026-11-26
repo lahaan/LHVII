@@ -2643,6 +2643,9 @@ pub(crate) fn install() {
             if opened != 0 {
                 g.opened(block);
                 drop(g);
+                // Renderer port #2's fallback says who wrote a block of the heap.
+                // (Local back-port (2026-11-26) of avatarmanz/VIctory-7900XTX renderer port 2.)
+                crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
