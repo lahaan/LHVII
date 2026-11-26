@@ -31,6 +31,13 @@ impl Slots {
         }
     }
 
+    /// Whether it is there.
+    fn has(&self, slot: u32) -> bool {
+        self.0
+            .get(slot as usize / 64)
+            .is_some_and(|bits| bits.load(std::sync::atomic::Ordering::Acquire) & (1 << (slot % 64)) != 0)
+    }
+
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -212,6 +219,31 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    /// The slots that may stand in `textures`, and those that may stand in
+    /// `placed`: kept by the two themselves under their locks, asked here
+    /// without them ([`slot_sets`]).
+    queued: std::sync::Arc<Slots>,
+    spanned: std::sync::Arc<Slots>,
+}
+
+/// Whether a write of a slot that holds no texture view leaves the locks of
+/// the queue of textures and of the spans alone when neither names the slot
+/// (on by default; `VICTORY_SLOT_SETS=0`: both are taken at every write, as
+/// before).
+///
+/// Local addition of 2026-11-26, not upstream. Every slot made anew
+/// ([`HostHeap::mirror`]) took both locks, for most of them only to take out
+/// an entry that was not there (a buffer view, or no view at all): in a
+/// profile of 110 s in the world on a Ryzen 7 3700X the title's threads and
+/// ours waited 131 ms for the queue's lock and 88 ms for the spans' in every
+/// second, the two longest waits for a lock after the write guards'. Each
+/// now keeps a bit for every slot it may name, set and cleared under its
+/// lock, and a write that would only take the slot out asks the bit first.
+/// Two writes of one slot at the same moment come out as one of the two
+/// orders they could take the lock in, as they did.
+fn slot_sets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_SETS").is_none_or(|v| v != "0"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -563,6 +595,10 @@ pub(crate) struct Spans {
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
+    /// A heap's spans: the slots that may stand in `by_slot` or `first`
+    /// (every one that does, and some that left another way), to be asked
+    /// without the lock ([`slot_sets`]). None: nobody asks (tests).
+    noted: Option<std::sync::Arc<Slots>>,
 }
 
 /// When a view the title writes makes an older view of other memory stale.
@@ -673,6 +709,9 @@ impl Spans {
         }
         self.by_start.entry(start).or_insert_with(|| (end, Default::default())).1.insert(index);
         self.by_slot.insert(index, start);
+        if let Some(noted) = &self.noted {
+            noted.put(index);
+        }
         stale
     }
 
@@ -680,6 +719,9 @@ impl Spans {
     /// memory of that and the smaller levels ends at `end`.
     fn shows(&mut self, index: u32, first: u32, end: u64) {
         self.first.insert(index, (first, end));
+        if let Some(noted) = &self.noted {
+            noted.put(index);
+        }
     }
 
     /// Whether slot `index`'s view is read from memory at or past `start`.
@@ -706,6 +748,10 @@ impl Spans {
     /// Slot `index` holds no placed texture view any more.
     fn forget(&mut self, index: u32) {
         self.first.remove(&index);
+        // (Neither map holds it from here on.)
+        if let Some(noted) = &self.noted {
+            noted.remove(index);
+        }
         let Some(start) = self.by_slot.remove(&index) else {
             return;
         };
@@ -954,6 +1000,11 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// A heap's queue: the slots that may stand in `slots` (every one that
+    /// does, and some that left another way than [`TextureQueue::remove`]),
+    /// to be asked without the lock ([`slot_sets`]). None: nobody asks
+    /// (tests).
+    queued: Option<std::sync::Arc<Slots>>,
 }
 
 impl TextureQueue {
@@ -968,10 +1019,16 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        if let Some(queued) = &self.queued {
+            queued.put(index);
+        }
     }
 
     fn remove(&mut self, index: u32) {
         self.slots.remove(&index);
+        if let Some(queued) = &self.queued {
+            queued.remove(index);
+        }
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -1096,6 +1153,9 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        if let Some(queued) = &self.queued {
+            queued.put(index);
+        }
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1142,9 +1202,26 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// after that): for passes that make many views, to name the one that did
 /// it.
 pub(crate) fn device_removed() -> Option<String> {
+    // Asked of the system at most every 50 ms while the device is there
+    // (local change of 2026-11-26, not upstream): the question is a call
+    // into the kernel each time, and the passes ask after every 256 slots
+    // and every texture made ready, 40 ms of the threads' time in every
+    // second of a profile on a Ryzen 7 3700X. Once it is gone every asking
+    // says so.
+    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = crate::host::now_ms() + 1;
+    if !GONE.load(Relaxed) && now < ASKED.load(Relaxed) + 50 {
+        return None;
+    }
+    ASKED.store(now, Relaxed);
     let host = host()?;
     // SAFETY: a plain query.
     let reason = unsafe { host.device.GetDeviceRemovedReason() };
+    if reason.is_err() {
+        GONE.store(true, Relaxed);
+    }
     reason.err().map(|e| e.to_string())
 }
 
@@ -1590,6 +1667,8 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let queued = std::sync::Arc::new(Slots::new(count as usize));
+        let spanned = std::sync::Arc::new(Slots::new(count as usize));
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -1617,12 +1696,14 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::default(),
+            textures: Mutex::new(TextureQueue { queued: Some(queued.clone()), ..Default::default() }),
+            queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            spanned: spanned.clone(),
             placed: {
-                let spans = std::sync::Arc::<Mutex<Spans>>::default();
+                let spans = std::sync::Arc::new(Mutex::new(Spans { noted: Some(spanned), ..Default::default() }));
                 if !sampler {
                     PLACED_SPANS
                         .lock()
@@ -2631,6 +2712,11 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
+        // Only to take it out, and the queue does not name it: nothing to do
+        // ([`slot_sets`]; a slot past the bits is asked under the lock).
+        if !(texture && !read_now) && index < self.count && slot_sets() && !self.queued.has(index) {
+            return;
+        }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if texture && !read_now {
             let due = if lately && !seen {
@@ -2715,7 +2801,12 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
+        // No placed texture view, and the spans do not name the slot: nothing
+        // to forget ([`slot_sets`]).
+        let nothing = placed_view.is_none() && index < self.count && slot_sets() && !self.spanned.has(index);
+        let stale = if nothing {
+            Vec::new()
+        } else {
             use std::sync::atomic::Ordering::Relaxed;
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first, held)| {
@@ -4242,7 +4333,9 @@ fn make_twinned(
                 if copy.base > 0
                     && let Some(desc) = &mut desc
                 {
-                    from_base(desc, copy.base);
+                    // SAFETY: a live resource.
+                    let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+                    from_base(desc, copy.base, own_mips);
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -4384,18 +4477,37 @@ fn make_twinned(
 /// The view `desc` of a texture, of a host copy of its levels from `base`
 /// on (`crate::resource::held_only`). What it shows of larger ones, if any,
 /// is left out.
-fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
-        return;
+fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, own_mips: u32) {
+    // Local port of VIctory-Belobug-AMD's (2026-11-26): clamped to the host
+    // copy's own levels (a capped one, `crate::resource` `over_cap`, has
+    // fewer than the view names), and arrays too.
+    let clamp_mips = |most: &mut u32, levels: &mut u32, lod: &mut f32| {
+        let lost = base.saturating_sub(*most);
+        *most = most.saturating_sub(base);
+        if own_mips > 0 {
+            *most = (*most).min(own_mips - 1);
+        }
+        if *levels != u32::MAX {
+            *levels = levels.saturating_sub(lost).max(1);
+            if own_mips > 0 {
+                *levels = (*levels).min(own_mips.saturating_sub(*most)).max(1);
+            }
+        }
+        *lod = (*lod - base as f32).max(0.0);
+    };
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2D };
+            clamp_mips(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+            clamp_mips(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        _ => {}
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
-    }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -4866,7 +4978,7 @@ mod tests {
         let view = |first, levels, clamp| {
             let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
             desc.Anonymous.Texture2D.ResourceMinLODClamp = clamp;
-            from_base(&mut desc, 3);
+            from_base(&mut desc, 3, 0);
             // SAFETY: the member its dimension says.
             let t = unsafe { desc.Anonymous.Texture2D };
             (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp)

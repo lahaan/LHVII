@@ -77,3 +77,12 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# Local addition (2026-11-26), not upstream: the diag build with whole-program
+# optimisation, for one PC. Built with RUSTFLAGS=-Ctarget-cpu=znver2 (Ryzen 7
+# 3700X), so the binary runs only on Zen 2 or newer. Lands in target\zen2 and
+# leaves target\diag as it is.
+[profile.zen2]
+inherits = "diag"
+lto = "fat"
+codegen-units = 1

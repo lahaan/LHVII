@@ -126,6 +126,10 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// The copy this is the card of, for one that stands in [`CARDED`]: set
+    /// once it does, so that `touched` going up can name the copy in
+    /// [`TOUCHED`] ([`touched_listed`]).
+    owner: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -308,6 +312,37 @@ pub(crate) fn card_room_kept() -> u64 {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// The copies of [`CARDED`] whose `touched` went up since [`card_dirty`] last
+/// took them: each once for every time it went up.
+static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// Whether [`card_dirty`] asks only the copies named in [`TOUCHED`] (on by
+/// default; `VICTORY_CARD_TOUCHED=0`: every copy of [`CARDED`], as before).
+///
+/// Local addition of 2026-11-26, not upstream. Every submission asked every
+/// copy in the card's memory whether it was touched: a count taken and given
+/// back and a flag stored for each, some thirty times a frame, for the few
+/// that were. With copies from 64 KiB up on the card
+/// (`VICTORY_CARD_BUFFERS_MIN_KB=64`) that was 6.4 % of the samples of the
+/// thread that prepares submissions on a Ryzen 7 3700X (a profile of 110 s
+/// in the world, 20,534 samples of that thread).
+fn touched_listed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_TOUCHED").is_none_or(|v| v != "0"))
+}
+
+/// Puts a copy with a card that was just made into [`CARDED`], and tells its
+/// card whose it is: before anyone else has the copy, so nothing has touched
+/// it yet. The one way into the list ([`touched_listed`] finds a copy only
+/// through its card's `owner`).
+fn list_carded(shadow: &Arc<Shadow>) {
+    let Some(card) = &shadow.card else {
+        return;
+    };
+    let _ = card.owner.set(Arc::downgrade(shadow));
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -617,8 +652,48 @@ impl SentRuns {
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
+    // Held to the end in both ways: one taking at a time.
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    if touched_listed() {
+        // The copies that are gone leave the list now and then, not at
+        // every asking.
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        if ASKED.fetch_add(1, Ordering::Relaxed) % 1024 == 0 {
+            carded.retain(|weak| weak.strong_count() > 0);
+        }
+        // Taken whole and let go before any copy's own locks: what touches
+        // a copy holds its `dirty` when it names it here.
+        let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+        for weak in touched {
+            let Some(shadow) = weak.upgrade() else {
+                continue;
+            };
+            // As below: the flag first, then the list under its lock. A
+            // copy touched between the two is named again and found empty.
+            let ranges = shadow
+                .card
+                .as_ref()
+                .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+                .map(|c| {
+                    let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                    let ranges = joined(std::mem::take(&mut *dirty));
+                    if relay() {
+                        let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                        sent.forget(fetched);
+                        sent.note_joined(sent_as, ranges.clone());
+                    }
+                    ranges
+                })
+                .unwrap_or_default();
+            if !ranges.is_empty() {
+                out.push((shadow, ranges));
+            }
+        }
+        // In the order they were made, which is the order of `CARDED`.
+        out.sort_by_key(|(shadow, _)| shadow.id);
+        return out;
+    }
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
@@ -4130,7 +4205,14 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && touched_listed()
+            && let Some(owner) = card.owner.get()
+        {
+            // It went up just now: named once for `card_dirty`, which puts
+            // it down again before it takes `dirty`.
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(owner.clone());
+        }
     }
 
     /// Whether shaders were ever declared to write it.
@@ -4427,6 +4509,7 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                owner: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -4583,6 +4666,7 @@ mod land_tests {
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
+                owner: Default::default(),
             size: len as u64,
         });
         Some(shadow)
@@ -4998,6 +5082,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
+                owner: Default::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5022,9 +5107,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-        }
+        list_carded(&shadow);
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
@@ -5226,10 +5309,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        owner: Default::default(),
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    list_carded(&shadow);
     Some(shadow)
 }
 
@@ -5315,6 +5399,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                owner: Default::default(),
                 size: len,
             };
             (on_card, Some(card))
@@ -5332,9 +5417,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.window = true;
     shadow.card = card;
     let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-    }
+    list_carded(&shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
     Some(shadow)

@@ -168,7 +168,18 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
 /// the ranges held ([`ASKING`]), the journal to read it, the journal to note
 /// in it, and the guards (faults of the title's among them).
 #[cfg(feature = "diagnostics")]
-static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
+static WAITS: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
+
+/// Diagnostics (local, 2026-11-26): whether this thread is VIctory's
+/// submitting one (`victory-submit`), whose waits for the guards are also
+/// counted on their own ([`WAITS`] 4).
+#[cfg(feature = "diagnostics")]
+fn on_submit_thread() -> bool {
+    thread_local! {
+        static ON: bool = std::thread::current().name().is_some_and(|n| n.starts_with("victory-submit"));
+    }
+    ON.with(|on| *on)
+}
 
 #[cfg(feature = "diagnostics")]
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
@@ -192,7 +203,7 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         let [n, ns] = [0, 1].map(|i| WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
         format!("{:.0} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
     };
-    format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
+    format!("ranges held {}, journal read {}, journal noted in {}, guards {} (of them the submitting thread {})", of(0), of(1), of(2), of(3), of(4))
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -1427,6 +1438,14 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_lock() {
+        return g;
+    }
+    #[cfg(feature = "diagnostics")]
+    if on_submit_thread() {
+        let began = std::time::Instant::now();
+        let g = waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
+        WAITS[4][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WAITS[4][1].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         return g;
     }
     waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()))

@@ -1935,7 +1935,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
-                    SPARE_MOST
+                    spare_most()
                 };
                 spare.give(chunk, size, limit)
             } else {
@@ -1956,6 +1956,26 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// The most bytes of spare chunks kept on a PC with 32 GiB or less
+/// (`VICTORY_SCRATCH_SPARE_MB=<n>`, up to [`SPARE_KEPT`]; [`SPARE_MOST`]
+/// unless given: as before).
+///
+/// Local addition of 2026-11-26, not upstream. With 128 MiB kept, lists in
+/// the world gave back more than that at a time and the rest was freed, to
+/// be made anew for the next lists: 45 ms of the threads' time in every
+/// second making chunks and 22 waiting for them to be resident (a profile on
+/// a Ryzen 7 3700X with 32 GiB, 5 to 8 of them free). Under memory pressure
+/// they all go, as before ([`trim_spare_chunks`]).
+fn spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(SPARE_MOST, |mb| (mb << 20).min(SPARE_KEPT))
+    })
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.

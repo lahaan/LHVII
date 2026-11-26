@@ -59,8 +59,30 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             limit
         };
+        // (The floor only while the PC's memory is not short.)
+        pool.least = if pressure || staging_limit == 0 { 0 } else { staging_floor() };
         pool.reclaim(tick, staging_limit, true);
     }
+}
+
+/// Empty blocks of staging buffers kept whatever the card's memory says
+/// (`VICTORY_STAGING_SPARE=<blocks>`, up to [`STAGING_KEPT`]; 0 unless
+/// given: as before).
+///
+/// Local addition of 2026-11-26, not upstream. How many empty blocks stay is
+/// asked of the card's memory ([`spares`]): two once it is at 85 % of its
+/// budget. A 16 GB card is there for as long as the world is shown, and the
+/// blocks of staging buffers are the PC's memory, not the card's: with two
+/// kept, blocks of 64 MiB were made, zeroed and let go again all the time
+/// (a profile on an RX 6900 XT and a Ryzen 7 3700X: 32 ms of the threads'
+/// time in every second making them, 31 waiting for them to be resident, 19
+/// letting them go, and a page fault for each of their pages). Under memory
+/// pressure ([`crate::residency::pressured`]) the floor is off.
+fn staging_floor() -> usize {
+    static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_SPARE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(STAGING_KEPT)
+    })
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -198,12 +220,15 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// The empty blocks it keeps whatever it is told (no more than `most`):
+    /// [`staging_floor`], set by [`room`].
+    least: usize,
     retry_growth_at: u64,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, least: 0, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -320,7 +345,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         // (Without a piece given back too, once there is less room.)
-        let most = limit.min(self.most);
+        let most = limit.min(self.most).max(self.least.min(self.most));
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || any || most < previous {
             let mut spare = 0;
