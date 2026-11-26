@@ -1,0 +1,105 @@
+﻿# Starts the title with VIctory built from D:\LEONIDA\cool_fox-main (target\diag).
+# Settings: the residency set of Play-VIctory.cmd (Series S), which is also the AMD fork's
+# scripts\play.ps1 set plus small buffers on the card (levels-on-demand is off since 2026-11-26).
+#
+#   .\play.ps1                    Series S profile (fits 32 GB RAM / 16 GB card)
+#   .\play.ps1 -Console series-x  Series X profile (the AMD fork measured 40-46 GB of memory with it)
+#   .\play.ps1 -Fast              adds JOIN_PARTS and UPLOAD_AHEAD (ran 199 s in the world without a fault; not shown
+#                                 to be faster). VICTORY_THIN is left out: with it the GPU device was lost 12-29 s into
+#                                 the world in every run of 2026-11-26. It is a race between the threads that translate
+#                                 lists: VICTORY_THIN_THREADS=1 ran 199 s without a fault (but slower than without
+#                                 THIN), 2 threads lost the device after 101 s, 4 after 38 s.
+#   .\play.ps1 -Safe              the default now; kept so the old command still works
+#   .\play.ps1 -RayTracing        the title's ray-traced indirect light (lit interiors, about a third slower)
+#   .\play.ps1 -WindowMax 1920x1080
+#   .\play.ps1 -More @{VICTORY_PANEL='1'}     any other VICTORY_ switch
+# Run it from a normal window, not as administrator (the driver keeps its shader cache elsewhere then).
+param(
+    [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
+    [switch]$Safe,
+    [switch]$Fast,
+    [switch]$RayTracing,
+    [string]$WindowMax,
+    # Which build. target\zen2 (the default since 2026-11-26): the current source with the local changes
+    # (shadow.rs card_dirty, VICTORY_CARD_TOUCHED=0 turns it off; descriptor\host.rs slot sets, VICTORY_SLOT_SETS=0;
+    # texture.rs staging table behind a reader/writer lock; the device asked about every 50 ms), whole-program
+    # optimised for Zen 2. Measured from one save point: about 15.0 -> 17 frames a second in the steady stretch.
+    # Measured without gain and left off: VICTORY_STAGING_SPARE=8 with VICTORY_SCRATCH_SPARE_MB=512 (fewer
+    # buffers made, 0.6 GB more memory), VICTORY_INPLACE=1, VICTORY_GUARD_REST=9000, VICTORY_MAP_THREADS=8.
+    # Built with: $env:RUSTFLAGS='-Ctarget-cpu=znver2'; cargo build --locked --profile zen2 -p victory --features diagnostics
+    # target\diag: the fork's code as downloaded, built 2026-11-26 14:05 and not rebuilt since (rebuilding it
+    # now would take the changed source).
+    # upstream: avatarmanz/VIctory-7900XTX main (commit 2de9980, 2026-11-26) in D:\LEONIDA\upstream-av, built with
+    # cargo build --locked --profile diag -p victory --features diagnostics. Has the VICTORY_PORT_* switches.
+    [ValidateSet('diag', 'zen2', 'upstream')][string]$Build = 'zen2',
+    # Keeps VIctory's submitting thread (victory-submit) on physical core 7 (logical 14-15, mask c000), where the
+    # title pins none of its threads (D:\LEONIDA\tools\pin.exe). Measured 2026-11-26: steady stretch the same, the
+    # streaming stretch's worst 5 s never below 4.5 fps in 3 runs (2.2-6.1 without); not proven.
+    [switch]$PinSubmit,
+    [hashtable]$More = @{}
+)
+$victory = if ($Build -eq 'upstream') { Join-Path $PSScriptRoot 'upstream-av\target\diag\victory.exe' }
+           else { Join-Path $PSScriptRoot "cool_fox-main\target\$Build\victory.exe" }
+$gameDir = Join-Path $PSScriptRoot 'victory'
+$exe = Join-Path $gameDir 'game_scarlett_master.exe'
+if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it: cargo build --locked --profile diag -p victory --features diagnostics"; return }
+if (-not (Test-Path $exe)) { Write-Host "No $exe."; return }
+
+$settings = @{
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+    VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
+    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_CARD_AWAKE = '1'; VICTORY_SHOW_AFTER = '1'
+    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'
+    # VICTORY_LEVELS_ON_DEMAND was '1' until 2026-11-26 evening. '0' measured better on this PC (6900 XT 16 GB):
+    # streaming stretch 7-13 fps instead of 2-9, median 12.1/12.7 instead of 9-11.7, card 11-11.8 GB instead of
+    # 13.7-14.2, no passes left without room (800-1,300 before). Steady stretch the same.
+    VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    VICTORY_D3D12_DRED = 'light'   # on a GPU failure crashes.log names the list and command it stopped in
+    VICTORY_PIPELINE_BOOK = '1'    # writes down the pipelines drawn with, for `victory warm --used`
+    # Submissions prepared and sent by a thread of VIctory's, not by the title's render thread. VICTORY_THIN
+    # turns this on too; alone it ran two 200 s tests on this PC without a fault (2026-11-26) and the busy
+    # stretch of the test went from 10-12 to 12.8-15 frames a second. '0' in -More turns it off.
+    VICTORY_ASYNC_SUBMIT = '1'
+}
+if ($Safe -or -not $Fast) {
+    $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
+} else {
+    $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
+    $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+}
+if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if ($WindowMax) { $settings.VICTORY_WINDOW_MAX = $WindowMax }
+foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+
+# Other VICTORY_ settings left over in this window go; cache and data folders stay if set.
+$paths = 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
+Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+$env:VICTORY_GAME_DIR = $gameDir
+# Warnings, plus the memory line every few seconds (private bytes, RAM free, commit left).
+if (-not $env:VICTORY_LOG -and -not $env:RUST_LOG) { $env:VICTORY_LOG = 'victory_gpu::copystat=info,warn' }
+$env:NO_COLOR = '1'
+
+# The world takes 25-35 GB for the title alone. With less commit (RAM + page file) than that
+# plus the rest of Windows, the GPU device is lost some 20 s after the world starts.
+$os = Get-CimInstance Win32_OperatingSystem
+$limitGb = [math]::Round($os.TotalVirtualMemorySize / 1MB, 1); $leftGb = [math]::Round($os.FreeVirtualMemory / 1MB, 1)
+if ($leftGb -lt 40) {
+    Write-Host "WARNING: only $leftGb GB of commit left (limit $limitGb GB). The world needs about 40 GB left:" -ForegroundColor Yellow
+    Write-Host "         set a larger page file (SystemPropertiesPerformance > Advanced > Virtual memory) and close other programs." -ForegroundColor Yellow
+}
+
+# Everything the run prints is also kept in a file (the newest 10 are kept).
+$logs = Join-Path $env:LOCALAPPDATA 'victory\logs'
+New-Item -ItemType Directory -Force $logs | Out-Null
+Get-ChildItem $logs -Filter 'run-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 9 | Remove-Item -Force
+$log = Join-Path $logs ("run-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+Write-Host "log: $log"
+
+if ($PinSubmit) {
+    $pinner = Join-Path $PSScriptRoot 'tools\pin.exe'
+    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command',
+        "`$t0 = Get-Date; do { Start-Sleep 2; `$p = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1 } until (`$p -or ((Get-Date) - `$t0).TotalSeconds -gt 120); if (`$p) { & '$pinner' `$p.Id c000 victory-submit }"
+}
+Push-Location $PSScriptRoot
+try { cmd /c "`"$victory`" run `"$exe`" --console $Console --execute 2>&1" | Tee-Object -FilePath $log } finally { Pop-Location }
