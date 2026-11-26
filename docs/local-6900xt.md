@@ -17,7 +17,7 @@ tools refuse to write game-derived output under the checkout.
   a second per 5-second log interval, the submitting thread's time a frame and
   whether the device was lost.
 - Not in the repository (the asset policy's allowlist has no `.py` or `.cpp`):
-  the readers kept beside the checkout in `D:\LEONIDA	ools`. `intervals.py
+  the readers kept beside the checkout in `D:\LEONIDA\tools`. `intervals.py
   <run log>` gives a table per interval; `analyze.py`, `whole.py` and
   `callers.py` read a `VICTORY_PROFILE` file; `pin.cpp` and `threads.cpp` set
   and list thread affinity.
