@@ -10,62 +10,108 @@ forks were written on.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
-## Where it stands on this PC (2026-11-26)
+## Where it stands on this PC (2026-11-27)
 
 One machine only: Windows 11, Ryzen 7 3700X, 32 GB RAM, Radeon RX 6900 XT
 16 GB (resizable BAR on), Series S profile, ray tracing off. Measured from one
-save point with scripted input; the full account is in
+save point with scripted input (a 385 s route that ends in a heavy scene which
+then stays the same); the full account, with every comparison, is in
 [docs/local-6900xt.md](docs/local-6900xt.md).
 
-| | |
-|---|---|
-| Steady stretch in the world | 16.5-18.5 fps (about 57 ms a frame) |
-| While the title streams | 7-13 fps |
-| Memory | 28-30 GB of private memory (a page file of 48-64 GB is needed with 32 GB of RAM), 11-12 GB of the card's |
-| What sets the frame | the one thread that prepares and sends submissions: about 43 ms of its own work a frame, in about 30 submissions. The card is not the limit. |
+| | 2026-11-26 | 2026-11-27 |
+|---|---|---|
+| Steady stretch in the world | 16.5-18.5 fps | 22.4-23.5 fps |
+| Heavy scene (3,550 draws and 38 submissions a frame) | 10-13 fps | 17-18.3 fps |
+| While the title streams | 7-13 fps | 12-19 fps, with a dip of 10-15 s at 7-11 |
+| Median of the whole route | about 12 fps | 17.2-17.9 fps |
+| Memory | 28-30 GB private | 25 GB private (a page file of 48-64 GB is needed with 32 GB of RAM), 12 GB of the card's |
 
-What moved the numbers here:
+The aim was a median of 20; it is met in the steady stretch only. A run of
+30 minutes with the launcher's settings kept the device (17.4 fps median); it
+stayed on the route and did not go through the open world.
+
+What sets the frame now: no longer the card and no longer one thread. The
+processor is the limit: about seven of its eight cores are busy in the heavy
+scene. The title's five recording threads spend over half their time in the
+layer's list calls, and while the world streams in the sixteen DirectStorage
+workers alone run five cores' worth of decompression that the console does in
+hardware.
+
+### The device loss
+
+The card's driver loses the device (0x887A0007, no page fault, no breadcrumbs)
+at the 2,048th live `ID3D12CommandAllocator`, whatever the lists recorded:
+`D:\LEONIDA\tools\allocs.cpp` (not in the repository) makes them one after the
+other and loses it there 4 times of 4; 1,900 run and run again. A play session
+of 37 minutes had reached about 1,900 of them in a heavy area when it died.
+`host/allocators.rs` now counts them, lends a list its prelude instead of
+giving it one for life, and keeps no idle list above 1,500: about 1,200 are
+alive in every run since. `VICTORY_THIN=1`, which lost the device within half
+a minute in every run before, runs a whole test with that (and is slower than
+the plain path here). Whether this was that session's loss is very likely, not
+shown: the session cannot be played again by a script.
+
+### What moved the numbers here
 
 | Change | Effect |
 |---|---|
-| `card_dirty` asks only the copies touched since it last asked (`shadow.rs`; `VICTORY_CARD_TOUCHED=0`: as before) | steady stretch about 15.0 to 16.9 fps |
-| `VICTORY_ASYNC_SUBMIT=1` | steady stretch the same; the busy end of the test 10-12 to 12.8-15 fps |
-| `VICTORY_LEVELS_ON_DEMAND=0` on a 16 GB card | streaming stretch 2-9 to 7-13 fps; card memory 13.7-14.2 to 11-12 GB; no passes left waiting for room |
+| `card_dirty` asks only the copies touched since it last asked (`VICTORY_CARD_TOUCHED=0`: as before) | steady stretch about 15.0 to 16.9 fps |
+| `VICTORY_ASYNC_SUBMIT=1` | the busy end of the test 10-12 to 12.8-15 fps |
+| `VICTORY_LEVELS_ON_DEMAND=0` on a 16 GB card | streaming stretch 2-9 to 7-13 fps; card memory 13.7-14.2 to 11-12 GB |
+| Copies of title memory by 32-byte AVX2 moves instead of `rep movsb` (2.3-3.1 GB/s on Zen 2 when source and destination are not aligned alike, 8-19 GB/s with the moves), unwatched memory compared before it is sent, `VICTORY_LAND_ECHO=1` | steady stretch 17.7 to 19-21 fps |
+| Draw-table work on the recording threads (`VICTORY_KEEP_QUICK`, `VICTORY_COPY_BATCH`, `VICTORY_BACK_NO_WAIT` and others, each `=0` for the old way) | heavy scene 10-13 to 13-17 fps with the other changes of that hour |
+| `VICTORY_SOFT_VIEWS=copies`, after Op-lite/victory-scarlett: views of the title's batch page-mapping copies are mapped only when touched | streaming stretch 7-11 to 12-17 fps; its check mode found no differing page |
+| `VICTORY_PORT_CONSTANTS=1`, renderer port 1 of avatarmanz/VIctory-7900XTX with its ordering fix: the title's 185 MB constants heap is read by the card in place | steady stretch 19-21 to 21-22 fps; the submitting thread 50 to 45 ms a frame |
+| `VICTORY_PORT_CBV=1`, renderer port 5: constant buffers read as raw bytes in place | median 17.2-17.5 against 16.4-17.1 in runs taken in turn |
+| The build without the diagnostics feature | 1-2 fps throughout |
 
-What did not, on this PC:
+`VICTORY_PORT_JOURNAL=1` (renderer port 7) is on for correctness, not speed:
+it decides which pass over the descriptor heaps' records a submission may
+take, where a local shortcut could take one begun too early.
 
-- `VICTORY_THIN=1` loses the GPU device 12-29 s into the world in every run: a
-  race between its translating threads (one thread: no loss, but slower).
-- Resizable BAR (`VICTORY_WINDOWS_BAR_MB`, `VICTORY_SEND_BAR`), thread
-  affinity, a longer guard rest (worse), spinning helper threads, earlier heap
-  sync rounds, `VICTORY_INPLACE`, `-Fast`, whole-program optimisation for Zen 2.
-- The texture size cap of VIctory-Belobug-AMD (`VICTORY_TEXTURE_MAX=auto`,
-  ported, off by default): no gain once levels-on-demand is off.
-- Renderer port 2 of avatarmanz/VIctory-7900XTX (`VICTORY_PORT_DESCRIPTORS=1`,
-  back-ported, off by default): all six stores patch and it runs, with no gain,
-  and its fallback finds 150-380 view records a frame that no store told of.
-- avatarmanz/VIctory-7900XTX main (2de9980) as a whole lost the device in both
-  runs here, 31 s and 47 s into the world.
-- The title's own settings file (async compute, transfer queues, LOD scales):
-  no effect on submissions or list calls.
+What did not, on this PC (each measured; details in the notes):
 
-Known faults: about one run in ten dies with an access violation in
-`amdxc64.dll` under `HostHeap::copy_to`; the sampling profiler
-(`VICTORY_PROFILE`) crashed a run once.
+- Profile-guided optimisation, two layouts of the title's threads over the
+  cores, high process priority, fewer or lower DirectStorage workers,
+  `VICTORY_SUBMIT_FRAMES=2`, the keep-awake loop off (worse).
+- A thread of its own for sending a submission's lists (`VICTORY_SEND_ASIDE`),
+  renderer ports 2 and 6 (`VICTORY_PORT_DESCRIPTORS`, `VICTORY_PORT_GUARD`),
+  Op-lite's table memo (`VICTORY_TABLE_MEMO`: 76 % of the entries left alone,
+  1-2 %), a second round of draw-table switches. All compiled in, off.
+- Resizable BAR (`VICTORY_WINDOWS_BAR_MB`, `VICTORY_SEND_BAR`), a longer guard
+  rest (worse), spinning helper threads, `VICTORY_INPLACE`, `-Fast`,
+  `VICTORY_TEXTURE_MAX=auto`, the title's own settings file.
+
+Known faults and loose ends:
+
+- The first run with renderer port 5 translates every shader again: half a
+  minute at 2 fps once the world loads, once.
+- Soft views and renderer port 6 were made to compile together and not looked
+  at beyond that: do not turn both on.
+- A review of renderer port 5 did not get through its binding of root constant
+  buffers; if the picture is wrong, `play.ps1 -Plain` takes the day's additions
+  out.
+- The sampling profiler (`VICTORY_PROFILE`) crashes a run now and then; one run
+  in about ten died in `amdxc64.dll` under `HostHeap::copy_to` on the 26th (not
+  seen in some 60 runs on the 27th).
+- The title does not end when its window is closed.
 
 ### Running it here
 
 ```powershell
 $env:RUSTFLAGS='-Ctarget-cpu=znver2'
-cargo build --locked --profile zen2 -p victory --features diagnostics
+cargo build --locked --profile lean -p victory                           # what the launcher runs
+cargo build --locked --profile zen2 -p victory --features diagnostics    # for measuring (-Build zen2)
 copy local\play.ps1 ..         # the launcher runs from the folder above
 ..\play.ps1                    # Series S, the measured settings
-..\play.ps1 -PinSubmit         # also keeps the submitting thread on one core
+..\play.ps1 -Plain             # without the additions of 2026-11-27
 ```
 
 The launcher looks beside itself for this checkout as `cool_fox-main` and for
-the dump as `victory` (here both are in `D:\LEONIDA`); `-PinSubmit` also needs
-`tools\pin.exe` there, which is not in the repository.
+the dump as `victory` (here both are in `D:\LEONIDA`). `local\tools` holds the
+scripts the measurements were made with (`trial.ps1` for one unattended run,
+`queue.ps1` for a list of them, `ab.ps1` and `fps.ps1` to read the logs); they
+expect that layout too.
 
 Everything below is the README of the fork this is built on, as it was.
 
