@@ -94,6 +94,18 @@ FSR frame generation is possible (the upscale call has depth and motion
 vectors) but is weeks of work and would show its artifacts at 10-17 real
 frames a second.
 
+**No FSR 4 here.** This build has no PC FSR path at all. The picture is
+upscaled by the title's own TAA, or with `VICTORY_UPSCALER=7` by the console's
+FSR DLL, which is the older kind without machine learning (and is faulty in
+motion under this layer). The forks that name FSR 4.1.2 answer the title's FSR
+calls with the PC FidelityFX SDK instead; that is not brought over. It is not
+ruled out by the card any more: FSR 4 ran on RX 9000 cards only until AMD's
+INT8 model for older ones, reported for the RX 6000 series from Adrenalin
+26.10.1 (October 2026) at a cost of 10-20 % of the card's time in others'
+tests. The driver installed here (26.11.2) has the component
+(`amdxcffx64.dll`). Whether the SDK then offers FSR 4 to this card under this
+layer was not tried.
+
 ### What moved the numbers here
 
 | Change | Effect |
