@@ -2590,6 +2590,19 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// (Local, 2026-11-27 evening: the size line, `crate::residency`) Host copies
+/// of title memory alive and the bytes of PC memory they hold ([`LIVE`]),
+/// then the bytes of their card sides and of those sides' "before" twins
+/// ([`CARD_BYTES`]).
+pub(crate) fn size_counts() -> [u64; 4] {
+    [
+        LIVE[0].load(Ordering::Relaxed),
+        LIVE[1].load(Ordering::Relaxed),
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+    ]
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {

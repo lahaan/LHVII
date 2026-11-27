@@ -1,4 +1,4 @@
-﻿# Runs a list of trials one after the other, unattended, and writes what each printed to a file.
+# Runs a list of trials one after the other, unattended, and writes what each printed to a file.
 #   .\queue.ps1 -Out D:\LEONIDA\tools\queue-1.txt -Trials @( @{Label='x'; More="VICTORY_AB='5,VICTORY_X'"; AB=$true}, ... )
 # Each entry: Label, More (settings for trial.ps1 -More), Switches (for play.ps1), AB (print ab.ps1 afterwards),
 # Grep (a pattern whose last three matching log lines are printed), Wait (seconds; 240).
@@ -10,7 +10,7 @@ foreach ($t in $trials) {
     $wait = if ($t.Wait) { [int]$t.Wait } else { 240 }
     $sw = if ($t.Switches) { [string]$t.Switches } else { '' }
     $more = if ($t.More) { [string]$t.More } else { '' }
-    $r = & 'D:\LEONIDA\tools\trial.ps1' -Label $t.Label -Detail -More $more -Switches $sw -WaitSeconds $wait -Shots $(if ($t.Shots) { [string]$t.Shots } else { '' }) -Priority $(if ($t.Priority) { [string]$t.Priority } else { '' }) | Select-Object -Last 5
+    $r = & 'D:\LEONIDA\tools\trial.ps1' -Label $t.Label -Detail -More $more -Switches $sw -WaitSeconds $wait -Shots $(if ($t.Shots) { [string]$t.Shots } else { '' }) -Priority $(if ($t.Priority) { [string]$t.Priority } else { '' }) -MoreKeys $(if ($t.MoreKeys) { [string]$t.MoreKeys } else { '' }) | Select-Object -Last 5
     Add-Content $Out ("`n=== {0}  [{1}]  {2}" -f $t.Label, $more, (Get-Date -Format HH:mm:ss)) -Encoding utf8
     Add-Content $Out $r -Encoding utf8
     $log = (Get-ChildItem "$env:LOCALAPPDATA\victory\logs" -Filter 'run-*.log' | Sort-Object LastWriteTime | Select-Object -Last 1).FullName

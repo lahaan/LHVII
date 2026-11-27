@@ -746,12 +746,47 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
+/// (Local, 2026-11-27 evening) Slot 0x58 `(this, 0, 0, ID3DBlob** out)`: a
+/// blob whose first word is the scratch memory the pipeline's shaders need,
+/// in KiB a wave (so the console's `TMPRING_SIZE` counts it). The FidelityFX
+/// upscaler asks it of each pipeline it makes (+0x5870) and, if any needs
+/// some, makes a scratch buffer of the largest times 208 waves and gives it
+/// to its lists (list slot 0x468). The host's driver gives the translated
+/// shaders the scratch they need itself: none is asked for here, as the
+/// method's absence said already, without the warning.
+/// `VICTORY_PIPELINE_SCRATCH=0`: not implemented, as before.
+#[cfg(windows)]
+extern "system" fn scratch(_: This, _what: u64, _flags: u64, out: *mut *mut std::ffi::c_void) -> HRESULT {
+    if !crate::toggled!("VICTORY_PIPELINE_SCRATCH") {
+        return object::E_NOTIMPL;
+    }
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: plain blob creation; the caller takes the reference.
+    match unsafe { windows::Win32::Graphics::Direct3D::Fxc::D3DCreateBlob(4) } {
+        Ok(blob) => {
+            // SAFETY: the blob holds 4 bytes.
+            unsafe {
+                blob.GetBufferPointer().cast::<u32>().write_unaligned(0);
+                *out = windows::core::Interface::into_raw(blob);
+            }
+            object::S_OK
+        }
+        Err(e) => e.code().0,
+    }
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    #[cfg(windows)]
+    {
+        f[11] = scratch as *const (); // 0x58 (local, 2026-11-27 evening)
+    }
     Table(f)
 };
 

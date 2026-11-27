@@ -128,7 +128,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -137,7 +137,8 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float hold;
+    float fall; float unused;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -179,7 +180,12 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    // (Local, 2026-11-27 evening, VICTORY_AMBIENT_HOLD: the mean falls by the
+    // clock and more slowly than it rises, and this frame's own mean is kept
+    // beside it, at 2 * CELLS + 1, for `raise`. Off: `fall` is `follow`.)
+    float share = dot(now, LUMA) < dot(was.rgb, LUMA) ? fall : follow;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, share) : now, 1.0);
+    cells[2 * CELLS + 1] = float4(now, 1.0);
 }
 #endif
 
@@ -319,7 +325,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // (Local, VICTORY_AMBIENT_HOLD: the light that has left the picture since
+    // the last seconds, a window turned away from, still lights the room: the
+    // picture's own light is all this estimate has, so without it a turn
+    // towards a wall went black within a few frames, each darker frame
+    // feeding the next. Nothing is added while the view holds still.)
+    float3 gone = hold * max(cells[CELLS].rgb - cells[2 * CELLS + 1].rgb, 0.0);
+    found = (lerp(found, cells[CELLS].rgb, 0.2) + gone) * level * open;
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -331,9 +343,49 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
+/// (Local, 2026-11-27 evening.) `VICTORY_AMBIENT_HOLD=<share>,<seconds>`
+/// (unset: 0.8,8; `0`: off, as before): the estimate has only the light the
+/// picture shows, so when the camera turns from a window to a wall the room's
+/// light was gone within a few frames (each frame's light is taken from the
+/// frame before, which was darker already), and came back when the window
+/// did. With this the slow mean of the light around falls by the clock, to
+/// 1/e in `seconds`, while it rises as fast as before, and `share` of what
+/// the mean holds above this frame's own mean is added to every point's
+/// light. A view that holds still gets nothing added. After a cut from a
+/// bright place to a dark one the dark one is too bright for those seconds.
+///
+/// Returns the share and how far the mean falls at this frame's keeping
+/// ([`Role::Radiance`], once a frame; other roles get the last answer).
+fn hold(role: Role) -> (f32, f32) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static SET: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_HOLD").unwrap_or_else(|_| "0.8,8".to_owned());
+        let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0));
+        let share = parts.next().flatten()?;
+        let seconds = parts.next().flatten().unwrap_or(8.0);
+        tracing::info!(share, seconds, "the stand-in holds the light that left the picture (VICTORY_AMBIENT_HOLD)");
+        Some((share, seconds))
+    });
+    let Some((share, seconds)) = set else {
+        return (0.0, 0.04);
+    };
+    static FALL: AtomicU32 = AtomicU32::new(0);
+    if role == Role::Radiance {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let now = std::time::Instant::now();
+        let before = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+        // The first frame, and one after a pause, as a frame of 33 ms.
+        let dt = before.map_or(0.033, |b| now.duration_since(b).as_secs_f32()).clamp(0.001, 1.0);
+        let dt = if dt >= 1.0 { 0.033 } else { dt };
+        FALL.store((1.0 - (-dt / seconds).exp()).to_bits(), Relaxed);
+    }
+    (share, f32::from_bits(FALL.load(Relaxed)))
+}
+
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -452,7 +504,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -461,6 +513,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
+    let (share, fall) = hold(role);
+    words[11] = share.to_bits();
+    words[12] = fall.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -468,7 +523,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());

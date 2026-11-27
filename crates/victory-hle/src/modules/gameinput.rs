@@ -1197,11 +1197,16 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
+            // (Local, 2026-11-27: the sticks and triggers too, so that a
+            // scripted run can walk and turn the camera with a real pad
+            // connected: W/A/S/D, I/J/K/L, Z and C as the stand-in has them.)
             if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
+                let keys: Vec<KeyState> = scripted()
+                    .into_iter()
+                    .map(|vk| KeyState { virtual_key: vk, ..Default::default() })
+                    .collect();
+                if !keys.is_empty() {
+                    pad = super::merged(pad, super::fallback(&keys));
                 }
             }
             Some(pad)

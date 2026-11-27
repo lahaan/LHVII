@@ -482,6 +482,12 @@ pub(crate) fn live_staging_bytes() -> u64 {
     STAGED[1].load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// (Local, 2026-11-27 evening: the size line, `crate::residency`) Staging
+/// buffers alive.
+pub(crate) fn live_staging_count() -> u64 {
+    STAGED[0].load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;

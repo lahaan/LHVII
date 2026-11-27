@@ -24,6 +24,10 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+// (Local, 2026-11-27 evening) The heap slot of a clear of an unordered access
+// view (`crate::list` `uav_clear`).
+mod uav_slot;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2750,6 +2754,12 @@ impl State {
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
         let most = (4000 / took).clamp(16, 256);
+        // (Local, 2026-11-27 evening) Slots of copies a slot holds over memory
+        // that looked unmapped (`VICTORY_REQUEUE_SWEEP`), and the slots of
+        // copies taken off a full card (`VICTORY_EVICT`), due again in those
+        // frames: both are told by the once-a-second sweep.
+        host.texture_slots_swept(frame);
+        host.texture_slots_evict(frame, most);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -2923,7 +2933,14 @@ impl State {
             // before.
             if !room {
                 let has_its_texture = reupload_when_full()
-                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                    && heap.handle(index).is_some_and(|handle| {
+                        host.texture_slot_made_from(index, handle)
+                            // (Local, 2026-11-27 evening) Or a new record of a
+                            // texture whose copy holds what it shows
+                            // (`crate::resource::admit_resident`).
+                            || (crate::resource::admit_resident()
+                                && crate::descriptor::view(handle).is_some_and(|view| crate::resource::resident_for(&view)))
+                    });
                 if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
@@ -3185,6 +3202,10 @@ impl State {
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
+        // (Local, 2026-11-27 evening) What waits for room, for the sweep's
+        // eviction and the size line.
+        let held = if room { 0 } else { host.texture_slots_held() as u64 };
+        crate::resource::REFUSED_LAST_PASS.store(held.max(refused as u64), Ordering::Relaxed);
         served
     }
 

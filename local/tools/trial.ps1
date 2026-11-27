@@ -1,4 +1,4 @@
-﻿# One unattended run of D:\LEONIDA\play.ps1 with extra settings; says whether the GPU device was lost.
+# One unattended run of D:\LEONIDA\play.ps1 with extra settings; says whether the GPU device was lost.
 # -KeysUntil: the last second a pad press is scripted for (longer for slow starts, as with the debug layer).
 # -Spread: runs tools\spread.exe on the process for the whole trial: 'all' gives every thread the whole affinity mask,
 #   '1f00=ff00 2000=c000' maps masks (see spread.cpp). -Detail: the log also takes the submitting thread's split
@@ -14,7 +14,10 @@ param([string]$Label, [string]$More = '', [int]$WaitSeconds = 210, [string]$Swit
       [string]$Shots = '',
       # -CloseWait: seconds the process gets to end by itself after its window is closed (a build that writes a
       # profile at its end needs more), before it is stopped.
-      [int]$CloseWait = 15)
+      [int]$CloseWait = 15,
+      # -MoreKeys '150-158:L,170-180:W': more scripted keys after the Enter presses (VICTORY_KEYS' form; W/A/S/D is the left
+      # stick, I/J/K/L the right one, also with a real pad connected since 2026-11-27 evening).
+      [string]$MoreKeys = '')
 $t0 = Get-Date
 while ((Get-Process victory -ErrorAction SilentlyContinue) -and ((Get-Date) - $t0).TotalSeconds -lt 30) { Start-Sleep 2 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { "victory is already running: not starting a trial"; return }
@@ -26,7 +29,8 @@ $t0 = Get-Date
 while ((Get-Process rustc, cargo, link, cl -ErrorAction SilentlyContinue) -and ((Get-Date) - $t0).TotalSeconds -lt 600) { Start-Sleep 3 }
 Start-Sleep 2
 $keys = (20..$KeysUntil | Where-Object { $_ % 4 -eq 0 } | ForEach-Object { "$($_):Enter" }) -join ','
-if ($Detail -and $More -notmatch 'VICTORY_LOG') { $More = "VICTORY_LOG='victory_gpu::copystat=info,victory_gpu::host=info,victory_gpu::descriptor=info,victory_gpu::queue=info,victory_gpu::ab=info,warn'; $More" }
+if ($MoreKeys) { $keys = "$keys,$MoreKeys" }
+if ($Detail -and $More -notmatch 'VICTORY_LOG') { $More = "VICTORY_LOG='victory_gpu::copystat=info,victory_gpu::host=info,victory_gpu::descriptor=info,victory_gpu::queue=info,victory_gpu::ab=info,victory_gpu::residency=info,victory_gpu::list=info,warn'; $More" }
 # Trials are of the diagnostics build unless a build is named (the launcher's own default is the lean one).
 if ($Switches -notmatch '-Build') { $Switches = "-Build zen2 $Switches" }
 $cmd = "& 'D:\LEONIDA\play.ps1' $Switches -More @{VICTORY_KEYS='$keys'; $More}"

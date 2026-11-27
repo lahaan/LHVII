@@ -387,6 +387,25 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// (Local, 2026-11-27 evening: the size line, `crate::residency`) The texture
+/// blocks: how many there are, the bytes textures hold in them, and how many
+/// hold no piece at all. Blocks times 64 MiB against the bytes held is the
+/// part of the card [`texture_room`] counts as free; only whole empty blocks
+/// are sure to take a texture of any size.
+pub(crate) fn texture_blocks() -> [u64; 3] {
+    let pool = lock(&TEXTURES);
+    let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() as u64;
+    [pool.blocks() as u64, HELD.load(Ordering::Relaxed), empty]
+}
+
+/// (Local, 2026-11-27 evening, `VICTORY_ROOM_WHOLE_BLOCKS=1`) [`texture_room`]
+/// with only the empty blocks counted: a block with one live piece is card
+/// memory in use whatever is free around that piece, and a texture larger
+/// than the largest free run in it takes a new block.
+pub(crate) fn texture_room_whole() -> u64 {
+    texture_blocks()[2] * BLOCK
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {

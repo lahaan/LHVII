@@ -483,6 +483,39 @@ impl CopyBatch {
     }
 }
 
+/// (Local, 2026-11-27 evening) Whether dynamic slots given back are made null,
+/// so that they stop holding what they showed (`VICTORY_RELEASE_NULL`: `full`,
+/// while the card has no room (`crate::resource::card_full`); `1`: always;
+/// unset or `0`: never, as before. Off since the review of the same evening:
+/// the slots are handed out in a ring that wraps every few frames, so each is
+/// written again soon anyway, and on a full card this was a null view, a
+/// descriptor copy and a retirement for tens of thousands of slots a frame on
+/// the landing and submitting threads). A dynamic slot holds its resource until a later
+/// table is given the slot and writes it, which on a ring of 262,144 slots
+/// may be never for slots past what the frames need: a texture the title has
+/// released stays on the card for that long. A slot given back is read by no
+/// list (its list has run; a later one is given it only after this), so a
+/// null view there changes no picture; the resource goes through the
+/// retirement queue, as any a slot lets go. Not always by default: each
+/// costs a null view written for every slot of every table, which on a card
+/// with room buys nothing. After DexNom's `release(.., discarded)`.
+fn release_null() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_RELEASE_NULL").as_deref() {
+        Ok("1") => 2,
+        Ok("full") => 1,
+        _ => 0,
+    }) {
+        0 => false,
+        1 => crate::resource::card_full(),
+        _ => true,
+    }
+}
+
+/// (Local, 2026-11-27 evening) Dynamic slots made null when given back
+/// ([`release_null`]), since the start.
+pub(crate) static RELEASED_NULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether a write of a slot that holds no texture view leaves the locks of
 /// the queue of textures and of the spans alone when neither names the slot
 /// (on by default; `VICTORY_SLOT_SETS=0`: both are taken at every write, as
@@ -1169,8 +1202,26 @@ pub(crate) fn remapped(at: usize, len: usize) {
         // the slots there are looked at when they are due, as before.
         STALE[2].fetch_add(ranges.len() as u64, Relaxed);
         ranges.clear();
+        // (Local, 2026-11-27 evening) Or every slot of the spans is looked
+        // at once by the next pass ([`remap_rescan`]).
+        if remap_rescan() {
+            ranges.push((0, u64::MAX));
+        }
     }
     ranges.push((start, end));
+}
+
+/// (Local, 2026-11-27 evening) Whether the notes of mapped and unmapped memory
+/// that no pass took, once there are too many, become one note of all memory,
+/// so that the next pass looks at every slot of a placed texture once (on by
+/// default; `VICTORY_REMAP_RESCAN=0`: they are dropped, as before). A dropped
+/// note is a texture streamed out whose slot keeps its host copy for the run,
+/// or one streamed in that is never uploaded. After DexNom 921d8d3
+/// (`merge_remaps`, "full-queue rescans"). The pass that takes it makes tens of
+/// thousands of slots due at once; its budget spreads them over frames, and
+/// those whose memory and copy are as they were cost a fingerprint each.
+fn remap_rescan() -> bool {
+    crate::toggled!("VICTORY_REMAP_RESCAN")
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -1307,6 +1358,11 @@ impl Due {
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
         fresh.sort_unstable_by(newest_first);
+        // (Local, 2026-11-27 evening) With [`due_turns`], first looks take
+        // turns with the slots looked at before.
+        if due_turns() && !again.is_empty() && !fresh.is_empty() {
+            return Self::in_turns(&again, &fresh, max);
+        }
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
@@ -1320,6 +1376,44 @@ impl Due {
         order.truncate(max);
         order
     }
+
+    /// (Local, 2026-11-27 evening, [`due_turns`]) Both sorted newest first:
+    /// a slot looked at before, then a first look, in turns, the first looks
+    /// themselves as before (the newest write, then the oldest, in turns);
+    /// what is left of either when the other runs out, after.
+    fn in_turns(again: &[(u64, u32, u64)], fresh: &[(u64, u32, u64)], max: usize) -> Vec<(u32, u64)> {
+        let mut firsts = Vec::with_capacity(fresh.len());
+        let (mut new, mut old) = (0, fresh.len());
+        while new < old {
+            firsts.push((fresh[new].1, fresh[new].2));
+            new += 1;
+            if new < old {
+                old -= 1;
+                firsts.push((fresh[old].1, fresh[old].2));
+            }
+        }
+        let mut order = Vec::with_capacity(max.min(again.len() + fresh.len()));
+        let mut retries = again.iter().map(|&(_, index, write)| (index, write));
+        let mut firsts = firsts.into_iter();
+        while order.len() < max {
+            match (retries.next(), firsts.next()) {
+                (None, None) => break,
+                (a, b) => order.extend(a.into_iter().chain(b)),
+            }
+        }
+        order.truncate(max);
+        order
+    }
+}
+
+/// (Local, 2026-11-27 evening) Whether the slots due are served with the ones
+/// looked at before (memory not mapped yet, or in part) and first looks in
+/// turns (on by default; `VICTORY_DUE_TURNS=0`: every one looked at before
+/// first, as before). A backlog of retries took the pass's bytes and time and
+/// new textures waited behind it. After DexNom 5f4c3df (`TextureQueue::due`).
+/// It changes the order the earlier measurements were made with.
+fn due_turns() -> bool {
+    crate::toggled!("VICTORY_DUE_TURNS")
 }
 
 impl TextureQueue {
@@ -2641,6 +2735,114 @@ impl HostHeap {
         true
     }
 
+    /// (Local, 2026-11-27 evening, `VICTORY_REQUEUE_SWEEP`) Makes the slots
+    /// of the placed textures at the addresses the sweep handed over
+    /// (`crate::resource::requeue_take`: copies held by a slot whose memory
+    /// looked unmapped) due from the next frame, as memory unmapped under them
+    /// would ([`HostHeap::texture_slots_remapped`]); here tables' slots too,
+    /// which those notes leave to draws that may have stopped. Returns how
+    /// many.
+    pub(crate) fn texture_slots_swept(&self, frame: u64) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        let starts = crate::resource::requeue_take();
+        if starts.is_empty() {
+            return 0;
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in &slots {
+            textures.changed(slot, frame, frame + 1);
+        }
+        slots.len()
+    }
+
+    /// (Local, 2026-11-27 evening, `VICTORY_EVICT`) For each host copy the
+    /// sweep picked to take off the card (`crate::resource::evict_take`):
+    /// when the slots of this heap that show it are all that holds it
+    /// besides its title texture, makes them null and puts them back in the
+    /// queue, due `back_in` frames later (a slot shaders still pick is made
+    /// again then, as soon as the card has room). A copy something else
+    /// holds too (a list, a table's slot, a slot of another view) is left as
+    /// it is: nulling its slots would free nothing. Returns the slots made
+    /// null.
+    pub(crate) fn texture_slots_evict(&self, frame: u64, back_in: u64) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        let picked = crate::resource::evict_take();
+        if picked.is_empty() {
+            return 0;
+        }
+        let at: Vec<(usize, usize, Vec<u32>)> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            picked.into_iter().map(|(start, this, texture)| (this, texture, placed.slots_at(start))).collect()
+        };
+        let shows = |slot: u32, texture: usize| {
+            self.kept.get(slot as usize).is_some_and(|h| h.raw.load(std::sync::atomic::Ordering::Acquire) == texture)
+        };
+        let mut nulled = Vec::new();
+        for (this, texture, slots) in at {
+            let holding: Vec<u32> = slots.into_iter().filter(|&slot| shows(slot, texture)).collect();
+            // Its references: the title texture's and one for each slot.
+            let all_here = crate::resource::holders(this)
+                .is_some_and(|(now, references)| now == texture && references as usize == holding.len() + 1);
+            if holding.is_empty() || !all_here {
+                crate::resource::evict_nulled(this, None);
+                continue;
+            }
+            let before = nulled.len();
+            for slot in holding {
+                let _made = self.made.lock(slot);
+                if self.made.get(slot).is_some_and(|key| key != 0) && shows(slot, texture) {
+                    self.unmake(slot);
+                    nulled.push(slot);
+                }
+            }
+            crate::resource::evict_nulled(this, Some(nulled.len() - before));
+        }
+        if !nulled.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &nulled {
+                textures.changed(slot, frame, frame + back_in);
+            }
+        }
+        nulled.len()
+    }
+
+    /// (Local, 2026-11-27 evening: the size line) Slots held back for lack of
+    /// room now ([`TextureQueue::hold`]).
+    pub(crate) fn texture_slots_held(&self) -> usize {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).held.len()
+    }
+
+    /// (Local, 2026-11-27 evening: the size line) Dynamic slots given back
+    /// that still hold a host resource, and dynamic slots taken. Reads one
+    /// flag and one address for each of 262,144 slots under the lock tables
+    /// take theirs with: about a millisecond, every 30 s.
+    pub(crate) fn dynamic_census(&self) -> [u64; 2] {
+        let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = [0u64; 2];
+        for (at, &taken) in guard.1.iter().enumerate() {
+            if taken {
+                c[1] += 1;
+            } else if self
+                .kept
+                .get(self.count as usize + at)
+                .is_some_and(|h| h.raw.load(std::sync::atomic::Ordering::Relaxed) != 0)
+            {
+                c[0] += 1;
+            }
+        }
+        c
+    }
+
     /// Whether host slot `index` shows the placed texture the title's record
     /// at `handle` views, by an earlier view of it.
     pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
@@ -3271,6 +3473,17 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        // (Local, 2026-11-27 evening) Made null first, while still taken: no
+        // table can be given them meanwhile ([`release_null`]).
+        if release_null() {
+            let end = first.saturating_add(n).min(self.count + self.dynamic);
+            for index in first..end {
+                if self.kept.get(index as usize).is_some_and(|h| h.raw.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+                    self.make_null(index);
+                    RELEASED_NULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
@@ -4916,6 +5129,15 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// (Local, 2026-11-27 evening) [`make`] into `at`, a slot of a heap of ours
+/// the card does not see, for the CPU handle of a clear of an unordered access
+/// view (`crate::list` `uav_clear`): the host resource the view is of (a depth
+/// texture's colour twin, a buffer's host copy), or `None` if the host cannot
+/// make it.
+pub(crate) fn make_unseen(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    make(view, at).flatten()
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -6144,6 +6366,27 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    /// (Local, 2026-11-27 evening, `VICTORY_DUE_TURNS`) Slots looked at
+    /// before and first looks take turns, the first looks in their own order
+    /// (newest, oldest, ...); what is left of either comes after; a backlog
+    /// of retries no longer keeps every first look out of a short pass.
+    #[test]
+    fn retries_take_turns_with_first_looks() {
+        // (frame written, slot, write), newest write first, as `order` sorts.
+        let again = [(1, 1, 30), (1, 2, 20), (1, 3, 10)];
+        let fresh = [(1, 10, 9), (1, 11, 8), (1, 12, 7), (1, 13, 6)];
+        let order: Vec<u32> = Due::in_turns(&again, &fresh, 100).into_iter().map(|d| d.0).collect();
+        assert_eq!(order, [1, 10, 2, 13, 3, 11, 12]);
+        let short: Vec<u32> = Due::in_turns(&again, &fresh, 3).into_iter().map(|d| d.0).collect();
+        assert_eq!(short, [1, 10, 2]);
+        let many: Vec<(u64, u32, u64)> = (0..50).map(|i| (1, 100 + i, 1000 - u64::from(i))).collect();
+        let order = Due::in_turns(&many, &fresh, 4);
+        assert_eq!(order.iter().filter(|d| d.0 >= 100).count(), 2);
+        // Without retries, as before.
+        let due = Due { again: Vec::new(), fresh: fresh.to_vec() };
+        assert_eq!(due.order(100).into_iter().map(|d| d.0).collect::<Vec<_>>(), [10, 13, 11, 12]);
     }
 
     /// (Local, 2026-11-27, `VICTORY_QUEUE_MARKS`) The exact set says which

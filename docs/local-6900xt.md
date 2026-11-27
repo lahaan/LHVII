@@ -88,6 +88,134 @@ What sets the frame now (`tools\prep.py`, `VICTORY_PROFILE`,
   no processor left for it.
 - The card's 3D engine is a third busy throughout.
 
+## Third round (2026-11-27, evening): the picture in motion, the card's memory
+
+A 39-minute play session on the second round's settings kept the device (the
+bounded allocators held) and reached a new save, in a house. Three things were
+reported from it: 9-11 frames a second there, a picture that got worse with
+play time (textures popping in and out) until a restart, and black things
+that move along when the camera turns, with the driver's frame generation on.
+
+**How this round was measured.** Runs from the new save cannot be compared
+with one another: the character starts in another place each time (kitchen,
+bathroom, deck, sofa) and an idle camera cuts between views (5,400 draws a
+frame at about 12.4 frames a second, 11,000 at about 8.5). Speed is compared
+on the old save's route again (`trial.ps1 -More "VICTORY_DATA_DIR='<copy of
+the old data folder>'"`) or by flipping a switch inside one run
+(`VICTORY_AB`); the new save serves for the picture. Pictures are the frames
+the layer itself shows, every 8th (`VICTORY_CAPTURE=<folder>` with
+`VICTORY_CAPTURE_WORLD=1`, diagnostics build), with the camera turned by
+scripted keys (`trial.ps1 -MoreKeys '200-212:L'`; `gameinput.rs` now gives
+scripted W/A/S/D and I/J/K/L to a connected pad's sticks too).
+
+**Where it ends.** With the evening's settings (TAA, the memory changes, the
+hold of indoor light) the old route gives, on the lean build: median 18.5
+frames a second (17.2-17.9 at the end of the second round), steady stretch
+24-26 (22.4-23.5), heavy scene 18.1-18.9 (17-18.3); one run. The diagnostics
+build: 16.5, 22-24 and 16.2-17.1. FSR's upscaler also owned the 21 MB buffer
+that was fetched back whole every frame; with TAA it is not there.
+
+**The black things are the layer's, not the driver's frame generation.** Two
+causes, both in frames captured before presentation:
+
+1. On the Series S profile the title upscales with the console build of AMD
+   FSR (`amd_fidelityfx_upscaler_xbox.dll`, mapped as a title DLL, its calls
+   translated like the title's). While the camera turns the frame is dark with
+   a fine grid and shows ghosts of the last view; it settles some 40 frames
+   after the turn ends. With the title's own TAA the frames stay sharp
+   (`-Console series-x` showed it; `VICTORY_UPSCALER=6`, upstream's
+   `victory-loader/src/resolution.rs` brought over, gives it on Series S).
+   The launcher now sets `VICTORY_UPSCALER=6`. On the old route: median 16.7
+   against 15.7 and 16.2, heavy scene 16.7-17.8 against 16.1-16.6, 492 ms of
+   processor time a frame against 534-554.
+   FSR called two things no fork had: `ClearUnorderedAccessViewUint`/`Float`
+   (list slots 53 and 54) and a pipeline-state query (slot 0x58, the scratch a
+   pipeline needs). Both are implemented (`list/uav_clear.rs`,
+   `draw/uav_slot.rs`, `VICTORY_UAV_CLEAR`, `VICTORY_PIPELINE_SCRATCH`; two
+   tests on the device). FSR's ghosts are still there with them: not found
+   yet (its motion vectors or depth inputs are the next suspects).
+2. Without ray tracing a room's indirect light is a stand-in estimated from
+   the light the picture itself shows (`ambient.rs`). Turning from a window
+   to a wall, each frame's estimate came from a darker frame: black within a
+   few frames, back when the window was. `VICTORY_AMBIENT_HOLD=<share>,<s>`
+   (on, `0.8,8`; `0`: off) lets the slow mean of the light fall by the clock
+   and adds the part of it that has left the picture. A view that holds still
+   gets nothing added. After a cut from a bright place to a dark one the dark
+   one is too bright for those seconds. Not yet seen in an indoor turn (the
+   test runs started outdoors): judge it in play.
+
+**Ray tracing** (`play.ps1 -RayTracing`) in the house: 10.2 frames a second
+against 12.0, the room darker and properly shadowed. The draws "dropped
+without a host pipeline" there (1,300-1,700 a frame) are all ray-tracing
+passes left out on purpose (the structure builder's stages, the lighting
+resolve); no shader is refused. The fork github.com/DexNom/VIctory, said to
+render properly, runs with ray tracing on at about 1 frame a second on a
+7900 XTX at 4K by its own README; its tree is another fork's import and
+shares only the first day of history with this one. Read for ideas, not
+merged.
+
+**Why the picture got worse with play time.** The card fills and nothing
+could free a texture that a descriptor slot still names:
+
+- A host copy is freed only when no slot and no list holds it
+  (`resource::let_go_idle`), and only from 88 % of the budget on. The title
+  leaves descriptors of textures it has dropped in its heap; each pins its
+  copy. From the "no room" line on (about 13 GB weighed) new textures waited.
+- Every 30 s the log now has one line, `victory_gpu::residency: sizes: ...`,
+  in every build: the card's use and the line, host textures by kind, pool
+  blocks against bytes held, what only slots hold, what was let go and
+  evicted (`VICTORY_SIZE_LINE_S`). The launcher's log filter shows it.
+- On the old route the weighed use reaches the line in three minutes and
+  stays there: 70,000-75,000 host textures, 7.2 GB, of them 1.1 GB copies
+  "sharing an address" (the same memory under another description, a copy
+  each), 0.4-0.8 GB held by slots alone, with the sweep letting go of 0.4-0.9
+  GB every 30 s. One texture per stretch of memory with a view per
+  description would give that 1.1 GB back; not done.
+- `VICTORY_EVICT` (on): after 2 s without room, with slots waiting, the
+  copies used longest ago that only slots hold are taken off the card, their
+  slots made null and due again. What our side sees of "used" is weak for
+  textures shaders pick by index, so one that comes back is spared for 30
+  minutes (`VICTORY_EVICT_SPARE_S`) and nothing is picked while earlier picks
+  are still going. With a budget far under need
+  (`VICTORY_TEXTURE_BUDGET_MB=3000`) it ran without a fault and 84 % of what
+  it took came back. On the old route with a budget just under what the route
+  needs (6000): 0.9 GB taken, 0.6 GB of it came back and is spared since, no
+  slot left waiting at the end, frame rate and picture as without (median
+  16.4). Not seen yet in a long session at the real line.
+- Smaller, each on with `=0` for the old way: `VICTORY_ORPHAN_WATCH` (copies
+  a slot outlives are counted), `VICTORY_REQUEUE_SWEEP` (slots of unmapped
+  memory made due again), `VICTORY_ADMIT_RESIDENT` (a new record of a texture
+  already on the card needs no room), `VICTORY_REMAP_RESCAN` (a full notice
+  queue rescans instead of dropping), `VICTORY_DUE_TURNS` (retries take turns
+  with first looks). `VICTORY_RELEASE_NULL=full|1` is off: a review found it
+  costs tens of thousands of descriptor writes a frame on a full card.
+
+**The house, by its profile** (12 frames a second, 75-90 ms a frame, 670-770
+ms of processor time a frame over all threads: the whole 3700X): the title's
+own code 27 %, spread thin; binding draws' tables on the five recording
+threads 31 %; the driver 8 %; audio 7.5 % (Opus and XMA decoding); threads
+wait 0.4 thread-seconds a second at the guards' lock. `VICTORY_PORT_GUARD=1`
+flipped in one run: 2 % shorter frames. Nothing cheap is left there.
+
+**Tried this round, no gain or worse:** `VICTORY_THIN=1` (old route: median
+14.5 against 15.7-16.2; it reaches the allocator cap of 1,500 in three
+minutes), `-Fast`, `VICTORY_PORT_DESCRIPTORS=1` (the heap-sync thread 30 -> 12
+ms a frame, frame rate the same), `VICTORY_OUTPUT=2560x1440` on Series S (the
+title stops in its back-buffer setup). Decided against: GPU decompression (the
+title's DirectStorage requests are zlib and BCPack, the console's hardware
+formats; a PC card's DirectStorage decodes GDeflate only) and mimalloc (the
+heap cost in the profile was the diagnostics build's counting allocator).
+
+**Frame generation.** The driver's (AFMF) works on finished frames without
+motion vectors; at 10-17 real frames a second its guesses are poor whatever
+the layer shows. Building FSR 3 frame generation in is possible: the title's
+upscale call has depth, motion vectors, jitter and the camera, and the Series
+S profile presents the picture and the HUD as two planes. It needs the
+title's FidelityFX calls intercepted and served by a PC provider (upstream
+has that for the upscaler), the swap chain replaced by the provider's, and
+both present paths made to work with it: weeks, and at this frame rate its
+artifacts and the added frame of delay would show.
+
 ## What changed the numbers
 
 | Change | Effect |

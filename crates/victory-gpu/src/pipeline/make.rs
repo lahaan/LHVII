@@ -156,7 +156,15 @@ impl Pending {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some("being made".into()),
+        // (Local, 2026-11-27 evening) One left out is never made: it was
+        // counted as being made, 937 a frame in run 172609 with no pipeline
+        // queued, which hid the few that were. Those are named by their
+        // shaders, so that a pass dropped while its pipeline is made can be
+        // told from the rest.
+        None => Some(match p.left_out {
+            Some(why) => why.into(),
+            None => format!("being made: {}", hashes(p)),
+        }),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders

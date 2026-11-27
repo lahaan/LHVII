@@ -479,6 +479,8 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// (Local, 2026-11-27 evening) The clears of unordered access views.
+const CLEAR_UAV: u64 = after(17);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -674,6 +676,64 @@ extern "system" fn copy_texture_region(
         &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
     );
 }
+/// (Local, 2026-11-27 evening) A clear of an unordered access view: the view
+/// record at the CPU handle as it is now (its slot may be written again right
+/// after; the host reads it at the call too), the GPU handle as a word (the
+/// console reads that slot when the list runs).
+#[allow(clippy::too_many_arguments)] // the method's own arguments
+fn clear_uav(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    float: bool,
+    count: u32,
+    rects: *const Rect,
+) {
+    if values.is_null() {
+        return;
+    }
+    let count = if rects.is_null() { 0 } else { count };
+    // A view record is three words; a view slot is 32 bytes.
+    let mut view = [0u64; 2];
+    // (After the review: where the CPU slot holds no view the GPU slot's
+    // record is taken now too, and the translation is given no handle: by
+    // then that slot may show another view, and the clear would have written
+    // another resource.)
+    let from = if crate::descriptor::view(cpu).is_some() || gpu == 0 { cpu } else { gpu };
+    if from != 0 {
+        // SAFETY: a view slot the title passes, 32 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, view.as_mut_ptr().cast(), 16) };
+    }
+    front(this).put_with(
+        CLEAR_UAV,
+        &[u64::from(count), 0, resource as u64, u64::from(float)],
+        &[bytes_of(view.as_ptr(), 2), bytes_of(values, 1), bytes_of(rects, count as usize)],
+    );
+}
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, gpu, cpu, resource, values, false, count, rects);
+}
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, gpu, cpu, resource, values.cast(), true, count, rects);
+}
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
     this: This,
@@ -789,6 +849,20 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 2 + 2 * step, boxed),
                 );
             }
+            CLEAR_UAV => {
+                // (Words: count, GPU handle, resource, float; the view record
+                // (2), the values (2), the rectangles.)
+                super::uav_clear::clear(
+                    list,
+                    w[1],
+                    w[4..].as_ptr() as u64,
+                    w[2] as This,
+                    at_or(w, 6),
+                    w[3] != 0,
+                    n as u32,
+                    at(w, 8, n),
+                );
+            }
             _ => {}
         }
     }
@@ -812,7 +886,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -848,6 +922,8 @@ const MINE: [(usize, *const ()); 50] = [
     (50, targets as *const ()),
     (51, clear_dsv as *const ()),
     (52, clear_rtv as *const ()),
+    (53, clear_uav_uint as *const ()),
+    (54, clear_uav_float as *const ()),
     (59, execute_indirect as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),
