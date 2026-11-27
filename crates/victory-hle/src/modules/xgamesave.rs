@@ -469,6 +469,7 @@ impl Update {
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
+            tracing::warn!(container = %self.name, "game save refused: another container's name hashes alike");
             return NO_ACCESS;
         }
         // The blobs after the update: name → new data or the kept file.
@@ -494,6 +495,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            tracing::warn!(container = %self.name, written, "game save refused: the update is too big");
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
@@ -504,6 +506,7 @@ impl Update {
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+            tracing::warn!(container = %self.name, written, free, "game save refused: no room");
             return hr;
         }
         let display = self.display.as_deref();
@@ -517,6 +520,9 @@ impl Update {
             let _ = std::fs::remove_dir_all(&old.dir);
             step();
         }
+        // (Local, 2026-11-27: said, so that a session's log shows whether and
+        // when the title saved; the launcher's log filter lets this through.)
+        tracing::info!(container = %self.name, version = number, bytes = written, "game save written");
         S_OK
     }
 }

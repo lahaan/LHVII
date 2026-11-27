@@ -200,23 +200,76 @@ fn sync_early() -> Option<std::time::Duration> {
     })
 }
 
-/// The thread's work: rounds asked for, rounds done.
+/// The thread's rounds, numbered from 1 in the order they are made (those it
+/// makes of its own too): the highest one wanted, the last one begun, the
+/// last one done. (Local, 2026-11-27: they were two counts of the rounds asked
+/// for; the numbers are what [`heaps_stamp`] needs.)
 #[cfg(windows)]
-static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+struct Rounds {
+    want: u64,
+    begun: u64,
+    done: u64,
+}
+
+#[cfg(windows)]
+static SYNC_ROUNDS: (std::sync::Mutex<Rounds>, std::sync::Condvar) =
+    (std::sync::Mutex::new(Rounds { want: 0, begun: 0, done: 0 }), std::sync::Condvar::new());
+
+/// Whether a submission takes a round that began after the title submitted
+/// its lists, whoever asked for it, in place of one of its own
+/// (`VICTORY_HEAP_SYNC_REUSE=0`: a round for every submission, begun when its
+/// preparing begins, as before). Local, 2026-11-27.
+///
+/// The thread that prepares submissions is behind the title: when it begins
+/// one, the next ones are in the line already, and with them every record
+/// their lists read (a title leaves the records of lists it has submitted
+/// alone until a fence behind them is reached, `crate::queue::behind`). The
+/// round made for the first of them has those records too. On one PC (RX
+/// 6900 XT, Ryzen 7 3700X): 30 rounds a frame of 0.65 ms each, 19 ms of the
+/// thread that makes them, and the submitting thread waited 5 ms a frame for
+/// them at the end of its preparing.
+#[cfg(windows)]
+fn sync_reuse() -> bool {
+    crate::toggled!("VICTORY_HEAP_SYNC_REUSE")
+}
+
+/// For lists the title submits now: what [`begin_sync_heaps_after`] takes to
+/// know which rounds have their records. `u64::MAX`: none but one begun when
+/// it is asked.
+#[cfg(windows)]
+pub(crate) fn heaps_stamp() -> u64 {
+    if !sync_aside() || !sync_reuse() {
+        return u64::MAX;
+    }
+    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).begun
+}
+
+/// Since the last frame line, of submissions' rounds ([`sync_reuse`]): asked
+/// for, found under way, found done.
+#[cfg(windows)]
+static SYNC_REUSED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
 pub(crate) struct SyncedHeaps(Option<u64>);
 
+/// Whether the thread of [`sync_aside`] runs: started by the first
+/// [`begin_sync_heaps_after`]. (Local back-port (2026-11-27) of
+/// avatarmanz/VIctory-7900XTX renderer port 7: it was that function's own,
+/// and [`round_after_now`] needs it too.)
 #[cfg(windows)]
-pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
+static SYNC_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Begins [`sync_heaps`] for lists submitted when `stamp` was taken
+/// ([`heaps_stamp`]): any round begun since then will do.
+#[cfg(windows)]
+pub(crate) fn begin_sync_heaps_after(stamp: u64) -> SyncedHeaps {
     if !sync_aside() {
         sync_heaps();
         return SyncedHeaps(None);
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
-    static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
@@ -225,7 +278,9 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             struct Over;
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    r.done = r.begun;
+                    drop(r);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -233,42 +288,133 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             let mut last = std::time::Instant::now();
             loop {
                 let mut r = rounds();
-                let mut asked = r.0 != r.1;
+                let mut asked = r.want > r.done;
                 while !asked {
                     let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
                         r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
-                        asked = r.0 != r.1;
+                        asked = r.want > r.done;
                         continue;
                     };
                     let (back, over) = SYNC_ROUNDS.1.wait_timeout(r, every).unwrap_or_else(|e| e.into_inner());
                     r = back;
-                    asked = r.0 != r.1;
+                    asked = r.want > r.done;
                     if over.timed_out() {
                         break;
                     }
                 }
+                // Under the lock: a stamp taken before this is of a time
+                // before the round reads anything.
+                r.begun = r.done + 1;
                 drop(r);
-                let _over = asked.then(|| {
+                if asked {
                     last = std::time::Instant::now();
-                    Over
-                });
+                }
+                let _over = Over;
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
             }
         });
-        THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
+        SYNC_THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
     });
-    if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
+    if !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
         sync_heaps();
         return SyncedHeaps(None);
     }
+    use std::sync::atomic::Ordering::Relaxed;
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    rounds.0 += 1;
-    let mine = rounds.0;
+    // The first round that began after the lists were submitted; without a
+    // stamp, the first that begins from now on (one under way began before).
+    let fresh = rounds.begun + 1;
+    let target = if stamp == u64::MAX || !sync_reuse() { fresh } else { stamp.saturating_add(1).min(fresh) };
+    if rounds.done >= target {
+        SYNC_REUSED[2].fetch_add(1, Relaxed);
+        return SyncedHeaps(None);
+    }
+    SYNC_REUSED[usize::from(rounds.begun >= target)].fetch_add(1, Relaxed);
+    rounds.want = rounds.want.max(target);
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
-    SyncedHeaps(Some(mine))
+    SyncedHeaps(Some(target))
+}
+
+// (Local back-port (2026-11-27) of avatarmanz/VIctory-7900XTX renderer port 7,
+// from here to `in_shader_heap`. Upstream numbers the rounds asked for and
+// done; this fork numbers each round as it begins ([`Rounds`]), so the round
+// that begins after now is the one after the last begun.)
+
+/// Renderer port #7 (`crate::port_journal`, from renderer patch #4):
+/// [`begin_sync_heaps_after`] for a submission that needs round `mark` (one
+/// that began after what it waits for was written, [`round_after_now`] or
+/// [`round_mark`]): asked for if it has not been. 0: a round of its own.
+/// (Counted in [`SYNC_REUSED`] as a stamp's is.)
+#[cfg(windows)]
+pub(crate) fn begin_sync_heaps_round(mark: u64) -> SyncedHeaps {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (The thread is started by the first `begin_sync_heaps_after`.)
+    if mark == 0 || !sync_aside() || !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
+        return begin_sync_heaps_after(u64::MAX);
+    }
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    // (A mark is never past the round after the last begun; were it, that
+    // one begins after now all the same.)
+    let target = mark.min(rounds.begun + 1);
+    if rounds.done >= target {
+        SYNC_REUSED[2].fetch_add(1, Relaxed);
+        crate::port_journal::STATS[crate::port_journal::EARLY_ROUNDS].fetch_add(1, Relaxed);
+        return SyncedHeaps(None);
+    }
+    SYNC_REUSED[usize::from(rounds.begun >= target)].fetch_add(1, Relaxed);
+    let asked = rounds.want < target;
+    rounds.want = rounds.want.max(target);
+    drop(rounds);
+    if asked {
+        SYNC_ROUNDS.1.notify_all();
+        crate::port_journal::STATS[crate::port_journal::LATE_ROUNDS].fetch_add(1, Relaxed);
+    } else {
+        crate::port_journal::STATS[crate::port_journal::EARLY_ROUNDS].fetch_add(1, Relaxed);
+    }
+    SyncedHeaps(Some(target))
+}
+
+/// Renderer port #7: the number of a round of the heaps' records that
+/// begins after this call, asked for if it is not wanted yet (at the title's
+/// submit: the round runs while the submission waits in the line). 0 if the
+/// records are not synced by a thread of their own (or it has not started
+/// yet).
+#[cfg(windows)]
+pub(crate) fn round_after_now() -> u64 {
+    if !sync_aside() || !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (round, ask) = crate::port_journal::round_after(rounds.want, rounds.begun);
+    if ask {
+        rounds.want = round;
+        drop(rounds);
+        SYNC_ROUNDS.1.notify_all();
+        crate::port_journal::STATS[crate::port_journal::ROUNDS_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    round
+}
+
+/// Renderer port #7: the number of the first round that begins after this
+/// call, not asked for ([`begin_sync_heaps_round`] asks for it if nobody
+/// did). 0 as [`round_after_now`].
+#[cfg(windows)]
+pub(crate) fn round_mark() -> u64 {
+    if !sync_aside() || !SYNC_THREAD.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).begun + 1
+}
+
+/// Whether `[at, at + len)` touches the title memory of a placed
+/// shader-visible heap of descriptors.
+#[cfg(windows)]
+pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
+    let (from, to) = (at as u64, at as u64 + len as u64);
+    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
 }
 
 #[cfg(windows)]
@@ -279,7 +425,7 @@ impl Drop for SyncedHeaps {
         };
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-        while rounds.1 < mine {
+        while rounds.done < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
@@ -580,6 +726,9 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     // (Local back-port (2026-11-26) of avatarmanz/VIctory-7900XTX renderer port 2.)
     crate::port_descriptors::line(frames);
+    // (Local back-port (2026-11-27) of renderer port 1 of
+    // avatarmanz/VIctory-7900XTX: its ordering's line.)
+    crate::draw::in_place_indirect_line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -592,9 +741,17 @@ pub(crate) fn sync_line(frames: f64) {
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let reused = [0, 1, 2].map(|i| SYNC_REUSED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if pages == 0 {
         return;
     }
+    tracing::info!(
+        "rounds over the heaps' records for submissions, per frame (VICTORY_HEAP_SYNC_REUSE=0: one each): {:.1} asked for, {:.1} \
+         found under way, {:.1} found done since the lists were submitted",
+        reused[0],
+        reused[1],
+        reused[2]
+    );
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
@@ -916,14 +1073,113 @@ struct Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+///
+/// (Local, 2026-11-27, not upstream.) The table itself is [`VIEWS_HELD`]:
+/// a reader holds this lock or, with [`views_sharded`], one of
+/// [`VIEW_SHARDS`] (its thread's), and a writer holds this one and all of
+/// those, so that either kind of reader keeps writers out, however the
+/// switch is set at the moment ([`views_read`], [`views_write`]).
+static VIEWS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// (Local, 2026-11-27) The table [`VIEWS`] guards, reached only through
+/// [`ViewsRead`] and [`ViewsWrite`].
+struct ViewsCell(std::cell::UnsafeCell<Views>);
+
+// SAFETY: the table is read only under a read lock of [`VIEWS`] or of a
+// shard, and written only under the write locks of all of them.
+unsafe impl Sync for ViewsCell {}
+
+static VIEWS_HELD: ViewsCell = ViewsCell(std::cell::UnsafeCell::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
-});
+}));
+
+/// (Local, 2026-11-27) Read locks of [`VIEWS`] by thread ([`views_sharded`]),
+/// each on cache lines of its own.
+#[repr(align(128))]
+struct Shard(std::sync::RwLock<()>);
+
+const VIEW_SHARD_COUNT: usize = 16;
+
+static VIEW_SHARDS: [Shard; VIEW_SHARD_COUNT] = [const { Shard(std::sync::RwLock::new(())) }; VIEW_SHARD_COUNT];
+
+/// (Local, 2026-11-27, not upstream.) Whether a reader of the table of views
+/// takes a read lock of its thread's own ([`VIEW_SHARDS`]) instead of the one
+/// every reader takes (`VICTORY_VIEWS_SHARDED=0`: that one, as before).
+///
+/// A read lock is two atomic writes to the lock's line, and every recording
+/// thread and every thread of the title that writes a descriptor takes this
+/// one for each view it looks up (each table entry a draw reads, every draw):
+/// the line went from core to core, and `descriptor::view_at`, little more
+/// than the lock and a copy, was 103 ms of every second (its own time) in a
+/// profile of heavy views on a Ryzen 7 3700X. With a lock for each of 16
+/// shards, threads given them in turn, a reader writes a line of its own (or
+/// one shared with a few); a writer, rarer (a view or shape not seen before, a
+/// resource released), takes all 17. What is read and written, and under
+/// which exclusion, is as before.
+fn views_sharded() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled!("VICTORY_VIEWS_SHARDED")
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// This thread's shard of [`VIEW_SHARDS`], given in turn at its first use.
+fn view_shard() -> usize {
+    thread_local! {
+        static SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    SHARD.with(|shard| {
+        let mut at = shard.get();
+        if at == usize::MAX {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            at = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % VIEW_SHARD_COUNT;
+            shard.set(at);
+        }
+        at
+    })
+}
+
+/// The table of views, shared ([`views_read`]).
+struct ViewsRead(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+
+impl std::ops::Deref for ViewsRead {
+    type Target = Views;
+    fn deref(&self) -> &Views {
+        // SAFETY: a read lock that keeps writers out is held ([`VIEWS`]).
+        unsafe { &*VIEWS_HELD.0.get() }
+    }
+}
+
+/// The table of views, alone ([`views_write`]).
+struct ViewsWrite {
+    _all: std::sync::RwLockWriteGuard<'static, ()>,
+    _shards: [std::sync::RwLockWriteGuard<'static, ()>; VIEW_SHARD_COUNT],
+}
+
+impl std::ops::Deref for ViewsWrite {
+    type Target = Views;
+    fn deref(&self) -> &Views {
+        // SAFETY: every lock of the table is held for writing ([`VIEWS`]).
+        unsafe { &*VIEWS_HELD.0.get() }
+    }
+}
+
+impl std::ops::DerefMut for ViewsWrite {
+    fn deref_mut(&mut self) -> &mut Views {
+        // SAFETY: as above; and the guard is borrowed alone.
+        unsafe { &mut *VIEWS_HELD.0.get() }
+    }
+}
+
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1110,12 +1366,18 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+fn views_read() -> ViewsRead {
+    // (Local, 2026-11-27) This thread's shard ([`views_sharded`]).
+    let lock = if views_sharded() { &VIEW_SHARDS[view_shard()].0 } else { &VIEWS };
+    ViewsRead(lock.read().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+fn views_write() -> ViewsWrite {
+    // (Local, 2026-11-27) And every shard, in order, whether the switch is
+    // on or not: readers of either kind may be under way.
+    let all = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    let shards = std::array::from_fn(|i| VIEW_SHARDS[i].0.write().unwrap_or_else(|e| e.into_inner()));
+    ViewsWrite { _all: all, _shards: shards }
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1319,6 +1581,21 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
+    }
+}
+
+/// (Local, 2026-11-27) Whether [`view_at`] of the same words names a view,
+/// without making a copy of it.
+#[cfg(windows)]
+pub(crate) fn view_named(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => views_read().list.get(i as usize).is_some_and(|(_, current)| *current == generation),
+        CONSTANT => true,
+        PLACED => {
+            let shape = payload(i, generation) >> PLACED_ADDRESS_BITS;
+            (shape as usize) < views_read().shapes.len()
+        }
+        _ => false,
     }
 }
 
@@ -1807,8 +2084,8 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let entries = || views_read().list.iter().filter(|(v, _)| mine(v)).count();
+        let shapes = || views_read().shapes.iter().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);

@@ -196,12 +196,20 @@ pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
+    /// When the title submitted it, for the rounds over the heaps' records
+    /// (`crate::descriptor::heaps_stamp`). Local, 2026-11-27.
+    heaps: u64,
 }
 
 #[cfg(windows)]
 impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
+    }
+
+    /// See the field.
+    pub(crate) fn heaps(&self) -> u64 {
+        self.heaps
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
@@ -275,10 +283,26 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
+        // (Nor while more command allocators live than the card's driver is
+        // safe with: `crate::host::allocators`.)
+        if !crate::host::allocators::room() {
+            // Too many live: this one goes, and an idle one with it, until
+            // there is room again.
+            let idle = {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                let taken = idle.0.pop();
+                if let Some(Idle(_, bytes)) = &taken {
+                    idle.1 -= bytes;
+                }
+                taken
+            };
+            drop(idle);
+            continue;
+        }
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
@@ -420,6 +444,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
         let single = earlier.is_empty() && gate.is_empty();
+        let heaps = crate::descriptor::heaps_stamp();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
@@ -429,6 +454,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                         host: part.host,
                         _uploads: Vec::new(),
                         _state: Default::default(),
+                        heaps,
                     },
                 )
             })
@@ -439,6 +465,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 host,
                 _uploads: uploads,
                 _state: state,
+                heaps,
             },
         ));
         let mut last = None;
@@ -501,6 +528,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 host,
                 _uploads: uploads,
                 _state: state,
+                heaps: crate::descriptor::heaps_stamp(),
             },
         ));
     }

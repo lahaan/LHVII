@@ -629,16 +629,33 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // (Local, 2026-11-27: while the world streams in, the workers took
+        // five cores' worth of processor time on a PC with eight, and the
+        // threads a frame waits for stood ready without a processor.
+        // `VICTORY_DSTORAGE_WORKERS=<n>`: fewer of them, at most as many as
+        // before; `VICTORY_DSTORAGE_PRIORITY=-1` or `-2`: they run below the
+        // other threads (below normal, lowest).)
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let workers = number("VICTORY_DSTORAGE_WORKERS").map_or(all, |n| (n.max(1) as usize).min(all));
+        let priority = number("VICTORY_DSTORAGE_PRIORITY").filter(|p| (-2..0).contains(p));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        if let Some(priority) = priority {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: the calling thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, ?priority, "dstorage: workers");
     });
     Some(scheduler)
 }

@@ -43,9 +43,18 @@ mod host;
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+// (Local back-port (2026-11-27) of renderer port 1 of avatarmanz/VIctory-7900XTX.)
+#[cfg(windows)]
+mod port;
+// (Local back-port (2026-11-27) of renderer port 5 of the upstream fork (3920dc26b).)
+#[cfg(windows)]
+mod port_cbv;
 // Local back-port (2026-11-26) of avatarmanz/VIctory-7900XTX renderer port 2.
 #[cfg(windows)]
 pub mod port_descriptors;
+// Local back-port (2026-11-27) of avatarmanz/VIctory-7900XTX renderer port 7.
+#[cfg(windows)]
+mod port_journal;
 #[cfg(windows)]
 mod land;
 pub mod list;
@@ -119,4 +128,10 @@ pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
+};
+// (soft views) `VICTORY_SOFT_VIEWS`: views of the page-mapping copies kept in the runtime's books alone.
+#[cfg(windows)]
+pub use watch::{
+    SOFT_BY_FAULT, SOFT_BY_OUR_WRITE, SOFT_BY_TITLE_CALL, SoftViews, soft_make_real, soft_reads, soft_view_gone,
+    soft_view_noted, soft_view_real, soft_view_would, use_soft_views,
 };

@@ -125,6 +125,9 @@ pub use shader::{
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+// (Local back-port (2026-11-27) of renderer port 5: its switch.)
+pub use shader::constants_raw;
+// (End of the local back-port of renderer port 5.)
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -2330,6 +2333,464 @@ mod tests {
         }
     }
 
+    // (Local back-port (2026-11-27) of renderer port 5: upstream's test (3920dc26b), then ours
+    // of a root constant buffer, of a constant buffer read per lane, of one picked from the heap,
+    // and of the translations without the switch.)
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
+    /// read as raw bytes through the raw twin of its slot, at a constant and
+    /// at a computed offset, and gives the dwords the constant buffer read
+    /// gives without the switch; the slot itself (a constant buffer view, of
+    /// other bytes here) is not read.
+    #[test]
+    #[cfg(windows)]
+    fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
+        let mut words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+            0xF428_0404,
+            0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+            0xF420_0504,
+            0x0000_0000, // s_buffer_load_dword s20, s[8:11], s0
+        ];
+        for (out, s) in (16..21u32).enumerate() {
+            // v_mov_b32 v1, s<s>; buffer_store_dword v1, s[12:15], offset 4 * out
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s);
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32));
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let table = |kind, at| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam { root: crate::RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![table(crate::ResourceType::Cbv, 0), table(crate::ResourceType::Uav, 8)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        // The twins start at slot 2: the constant buffer's (slot 0) is 2, the UAV's (1) 3.
+        const TWINS: u32 = 2;
+        let lowered = |raw: bool| {
+            super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
+            super::shader::RAW_VIEWS_HERE.set(Some(if raw { TWINS } else { 0 }));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+            l
+        };
+        let (before, after) = (lowered(false), lowered(true));
+        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
+        let other: Vec<u32> = vec![0xdead_beef; 64];
+        let s0 = 8u32;
+        let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (raw, l) in [(false, before), (true, after)] {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+                v.validate(&mut dxil).unwrap();
+            }
+            let Ok(host) = super::host::Host::new(true) else {
+                eprintln!("no software adapter; the dispatch is skipped");
+                return;
+            };
+            let cs = super::HostShader {
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            let views: Vec<super::host::View> = if raw {
+                vec![
+                    super::host::View::Cbv(&other),
+                    super::host::View::RawUav(8),
+                    super::host::View::Buffer { data: &data, stride: super::host::Stride::Raw },
+                    super::host::View::RawUav(8),
+                ]
+            } else {
+                vec![super::host::View::Cbv(&data), super::host::View::RawUav(8)]
+            };
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &super::host::Dispatch {
+                        roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            // The UAV is written where the program reads it: its twin with the switch.
+            let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
+            assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+        }
+    }
+
+    /// (Ours.) A one-thread wave32 compute program for the tests of renderer port 5: its words,
+    /// root parameters, used resources and user SGPRs.
+    #[cfg(windows)]
+    struct Port5Program {
+        words: Vec<u32>,
+        layout: Vec<crate::RootParam>,
+        used: Vec<crate::UsedResource>,
+        sgprs: u32,
+    }
+
+    #[cfg(windows)]
+    impl Port5Program {
+        /// Stores s<r> for each of `regs` at dword k of the UAV in s[12:15], then `s_endpgm`.
+        fn stored(mut words: Vec<u32>, regs: std::ops::Range<u32>) -> Vec<u32> {
+            for (out, s) in regs.enumerate() {
+                words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s); // v_mov_b32 v1, s<s>
+                words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32)); // buffer_store_dword v1, s[12:15]
+                words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+            }
+            words.push(0xBF81_0000); // s_endpgm
+            words
+        }
+
+        fn param(root: crate::RootType, user_data: u8, sgprs: u32, slot: u8) -> crate::RootParam {
+            crate::RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot }
+        }
+
+        fn used(kind: crate::ResourceType, root: crate::RootType, at: u32, user_data: u8, slot: u8) -> crate::UsedResource {
+            crate::UsedResource { kind, root, table_offset_dwords: at, lower_bound: 0, stride: 4, dwords: 4, user_data, slot }
+        }
+
+        /// Upstream's program above: a table's constant buffer by scalar loads at 0x10 and at s0.
+        fn table() -> Self {
+            let words = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer)
+                0xF408_0302,
+                0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+                0xF428_0404,
+                0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+                0xF420_0504,
+                0x0000_0000, // s_buffer_load_dword s20, s[8:11], s0
+            ];
+            use crate::{ResourceType as R, RootType as T};
+            Port5Program {
+                words: Self::stored(words, 16..21),
+                layout: vec![Self::param(T::Constants, 0, 4, 0), Self::param(T::Table, 4, 1, 1)],
+                used: vec![Self::used(R::Cbv, T::Table, 0, 4, 1), Self::used(R::Uav, T::Table, 8, 4, 1)],
+                sgprs: 5,
+            }
+        }
+
+        /// A root constant buffer (root parameter 0, its address in s[0:1]) read by scalar loads
+        /// at 0x10 and 0x24 through the descriptor the code builds around it.
+        fn root() -> Self {
+            let words = vec![
+                0x8805_FF01,
+                0x0010_0000, // s_or_b32 s5, s1, 0x100000
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE86_03C1, // s_mov_b32 s6, -1
+                0xBE87_03FF,
+                0x1101_4FAC, // s_mov_b32 s7, 0x11014fac
+                0xF428_0402,
+                0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[4:7], 0x10
+                0xF420_0502,
+                0xFA00_0024, // s_buffer_load_dword s20, s[4:7], 0x24
+                0xBE83_0380, // s_mov_b32 s3, 0
+                0xF408_0301,
+                0xFA00_0000, // s_load_dwordx4 s[12:15], s[2:3], 0x0 (the UAV)
+            ];
+            use crate::{ResourceType as R, RootType as T};
+            Port5Program {
+                words: Self::stored(words, 16..21),
+                layout: vec![Self::param(T::Descriptor, 0, 2, 0), Self::param(T::Table, 2, 1, 1)],
+                used: vec![Self::used(R::Cbv, T::Descriptor, 0, 0, 0), Self::used(R::Uav, T::Table, 0, 2, 1)],
+                sgprs: 3,
+            }
+        }
+
+        /// A table's constant buffer read per lane (vector loads at s0 + 4 and s0 + 16).
+        fn lane() -> Self {
+            let words = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer)
+                0xF408_0302,
+                0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+                0x7E04_0200, // v_mov_b32 v2, s0
+                0xE030_1004,
+                0x8002_0102, // buffer_load_dword v1, v2, s[8:11], 0 offen offset:4
+                0xE030_1010,
+                0x8002_0302, // buffer_load_dword v3, v2, s[8:11], 0 offen offset:16
+                0xE070_0000,
+                0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0
+                0xE070_0004,
+                0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0 offset:4
+                0xBF81_0000, // s_endpgm
+            ];
+            Port5Program { words, ..Self::table() }
+        }
+
+        /// A buffer picked from the view heap (entry 1) and read by scalar loads at 0x10 and 0x8:
+        /// a constant buffer by the host's table of strides.
+        fn picked() -> Self {
+            let words = vec![
+                0xBE86_0301, // s_mov_b32 s6, s1
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xBE8C_03A0, // s_mov_b32 s12, 32
+                0xF408_0203,
+                0x1800_0000, // s_load_dwordx4 s[8:11], s[6:7], s12 (heap entry 1)
+                0xF428_0404,
+                0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+                0xF420_0504,
+                0xFA00_0008, // s_buffer_load_dword s20, s[8:11], 0x8
+                0xBE82_0300, // s_mov_b32 s2, s0
+                0xBE83_0380, // s_mov_b32 s3, 0
+                0xF408_0301,
+                0xFA00_0000, // s_load_dwordx4 s[12:15], s[2:3], 0x0 (the UAV)
+            ];
+            use crate::{ResourceType as R, RootType as T};
+            Port5Program {
+                words: Self::stored(words, 16..21),
+                layout: vec![Self::param(T::Table, 0, 1, 0), Self::param(T::ResourceHeap, 1, 1, 1)],
+                used: vec![Self::used(R::Uav, T::Table, 0, 0, 0)],
+                sgprs: 2,
+            }
+        }
+
+        /// Lowered with the switch `raw` and the host's raw twins from `twins` (0: none).
+        fn lowered(&self, raw: bool, twins: u32) -> super::lower::Lowered {
+            let native = super::NativeProgram {
+                stage: super::HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: self.layout.clone(),
+                used: self.used.clone(),
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: self.sgprs << 1, threads: [1, 1, 1] }),
+                code: self.words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
+            super::shader::RAW_VIEWS_HERE.set(Some(twins));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+            l.unwrap()
+        }
+
+        /// Runs `l` on WARP (validated first where `dxil.dll` is) with the user data `ud`, the
+        /// root views `views_at` (root parameter, argument) and the view heap `heap`: each UAV's
+        /// dwords in heap order. `None`: no software adapter.
+        fn run(
+            l: super::lower::Lowered,
+            mut ud: Vec<u32>,
+            views_at: Vec<(u32, super::host::Root)>,
+            heap: &[super::host::View],
+        ) -> Option<Vec<Vec<u32>>> {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+                v.validate(&mut dxil).unwrap();
+            }
+            let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = super::host::Host::new(true) else {
+                eprintln!("no software adapter; the dispatch is skipped");
+                return None;
+            };
+            let cs = super::HostShader {
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            ud.resize(cs.user_data_dwords().max(1) as usize, 0);
+            let mut roots = vec![(0, super::host::Root::Constants(ud))];
+            roots.extend(views_at);
+            let dispatch = super::host::Dispatch { roots, views: heap, samplers: &[], groups: [1, 1, 1] };
+            Some(host.dispatch(&root, &pso, &dispatch).unwrap())
+        }
+    }
+
+    /// (Ours.) Renderer port 5: a root constant buffer is read as raw bytes through the root SRV
+    /// of its root parameter, which gives the dwords the root constant buffer gives without the
+    /// switch.
+    #[test]
+    #[cfg(windows)]
+    fn root_constant_buffers_read_as_raw_bytes_through_a_root_srv() {
+        let program = Port5Program::root();
+        let (before, after) = (program.lowered(false, 0), program.lowered(true, 0));
+        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        assert_eq!((&before.root_cbvs[..], &before.root_srvs[..]), (&[0u8][..], &[][..]), "without the switch: a root CBV");
+        assert_eq!((&after.root_cbvs[..], &after.root_srvs[..]), (&[][..], &[0u8][..]), "with the switch: a root SRV");
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0203_0405u32.wrapping_mul(i + 7) ^ 0x2000_0000).collect();
+        let want = vec![data[4], data[5], data[6], data[7], data[9]];
+        for (srv, l) in [(false, before), (true, after)] {
+            let views = [super::host::View::RawUav(8)];
+            let root = super::host::Root::View { srv, data: data.clone() };
+            let Some(out) = Port5Program::run(l, Vec::new(), vec![(1, root)], &views) else { return };
+            assert_eq!(out[0][..5], want[..], "switch {srv}: {out:x?}");
+        }
+    }
+
+    /// (Ours.) Renderer port 5: a table's constant buffer read per lane (a dynamically indexed
+    /// array) is read as raw bytes through the raw twin of its slot too.
+    #[test]
+    #[cfg(windows)]
+    fn constant_buffers_read_per_lane_read_their_twins() {
+        let program = Port5Program::lane();
+        const TWINS: u32 = 2;
+        let (before, after) = (program.lowered(false, 0), program.lowered(true, TWINS));
+        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0105_0709u32.wrapping_mul(i + 5) ^ 0x1000_0000).collect();
+        let other: Vec<u32> = vec![0xdead_beef; 64];
+        let s0 = 8u32;
+        let want = vec![data[3], data[6]];
+        for (raw, l) in [(false, before), (true, after)] {
+            use super::host::View;
+            let views: Vec<View> = if raw {
+                vec![View::Cbv(&other), View::RawUav(8), View::Buffer { data: &data, stride: super::host::Stride::Raw }, View::RawUav(8)]
+            } else {
+                vec![View::Cbv(&data), View::RawUav(8)]
+            };
+            let Some(out) = Port5Program::run(l, vec![s0, 0, 0, 0, 0], Vec::new(), &views) else { return };
+            let got = out.iter().find(|o| o[..2].iter().any(|&w| w != 0)).map(|o| o[..2].to_vec());
+            assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+        }
+    }
+
+    /// (Ours.) Renderer port 5: a constant buffer picked from the view heap (the host's table
+    /// of strides says it is no buffer view) is read through the raw twin of its slot as raw
+    /// bytes with the switch, as a constant buffer there without it.
+    #[test]
+    #[cfg(windows)]
+    fn picked_constant_buffers_read_their_twins_as_raw_bytes() {
+        let program = Port5Program::picked();
+        // The UAV's twin (table slot 0) is 4, the picked buffer's (slot 1) 5.
+        const TWINS: u32 = 4;
+        let (before, after) = (program.lowered(false, TWINS), program.lowered(true, TWINS));
+        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0307_0b0du32.wrapping_mul(i + 2) ^ 0x0800_0000).collect();
+        let other: Vec<u32> = vec![0xdead_beef; 64];
+        let want = vec![data[4], data[5], data[6], data[7], data[2]];
+        let strides = super::SLOT_STRIDES;
+        for (raw, l) in [(false, before), (true, after)] {
+            use super::host::View;
+            assert_eq!(l.root_srvs, [strides], "the table of strides alone");
+            let twin = if raw { View::Buffer { data: &data, stride: super::host::Stride::Raw } } else { View::Cbv(&data) };
+            let views = [View::RawUav(8), View::Cbv(&other), View::Cbv(&other), View::Cbv(&other), View::RawUav(8), twin];
+            // Slot 1's stride: 0, no buffer view.
+            let table = super::host::Root::View { srv: true, data: vec![0; 8] };
+            let Some(out) = Port5Program::run(l, Vec::new(), vec![(1, table)], &views) else { return };
+            let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
+            assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+        }
+    }
+
+    /// (Ours.) Without the switch these programs translate to the bytes they did before renderer
+    /// port 5 was brought in (their FNV-1a, taken from the translator as it was), with and
+    /// without the host's raw twins; with the switch to other bytes.
+    #[test]
+    #[cfg(windows)]
+    fn without_the_switch_translations_are_as_before_the_port() {
+        // (The switches the translator reads, as `build.rs` lists them; cargo sets its two
+        // fingerprints for the tests too.)
+        let ours = ["VICTORY_SHADER_SOURCE_HASH", "VICTORY_SHADER_SWITCHES"];
+        let mut switches = env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty() && !ours.contains(n));
+        if let Some(set) = switches.find(|n| std::env::var_os(n).is_some()) {
+            eprintln!("{set} is set: the translations may differ from the recorded ones; skipped");
+            return;
+        }
+        let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
+        // (Taken with the translator of the tree the port was brought into, 2026-11-27.)
+        const BEFORE: [(&str, u32, u64); 8] = [
+            ("table", 0, 0x9fcf_0f20_76da_b63f),
+            ("table", 4, 0x6932_20c8_58eb_f34e),
+            ("root", 0, 0xfe1a_0109_d22f_ef43),
+            ("root", 4, 0xb408_cfe9_7b1b_207a),
+            ("lane", 0, 0x1aae_2904_d70c_279f),
+            ("lane", 4, 0xdc76_0032_0592_0437),
+            ("picked", 0, 0xd60f_daaa_7c98_35d4),
+            ("picked", 4, 0xea38_fd58_7f25_bf6f),
+        ];
+        let programs = [
+            ("table", Port5Program::table()),
+            ("root", Port5Program::root()),
+            ("lane", Port5Program::lane()),
+            ("picked", Port5Program::picked()),
+        ];
+        for (name, program) in &programs {
+            for twins in [0, 4] {
+                let off = fnv(&program.lowered(false, twins).dxil);
+                eprintln!("(\"{name}\", {twins}, {off:#018x}),");
+                let was = BEFORE.iter().find(|b| b.0 == *name && b.1 == twins).map(|b| b.2);
+                assert_eq!(Some(off), was, "{name}, twins from {twins}: the translation without the switch changed");
+                let on = fnv(&program.lowered(true, twins).dxil);
+                if *name == "root" || twins != 0 {
+                    assert_ne!(on, off, "{name}, twins from {twins}: the switch changes the translation");
+                } else {
+                    // Without twins a table's or a picked constant buffer has nowhere raw to be read.
+                    assert_eq!(on, off, "{name}, without twins: the switch changes nothing");
+                }
+            }
+        }
+    }
+
+    // (End of the local back-port of renderer port 5.)
     #[test]
     fn valu_div_f32_sequence_executes_on_gpu() {
         let words: &[u32] = &[

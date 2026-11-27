@@ -30,5 +30,9 @@ diagnostics = [
     "victory-shader/diagnostics",
 ]
 
+# Local addition (2026-11-27): the build that counts for profile-guided optimisation writes its counts
+# on a timer (see main.rs); needs RUSTFLAGS with -Cprofile-generate to link.
+pgo-dump = []
+
 [lints]
 workspace = true

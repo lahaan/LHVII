@@ -39,6 +39,141 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    // The same copy with 32-byte moves (local, 2026-11-27; see `copy`). The
+    // first and last 32 bytes are read before anything is written and stored
+    // last, the bytes between go in blocks to a destination aligned to 32;
+    // from 256 KiB on with stores that leave the caches alone. Only volatile
+    // registers (ymm0-ymm5, rax, rcx, rdx, r8, r9) and no stack, as above.
+    ".globl victory_safe_wide",
+    ".globl victory_safe_wide_at",
+    ".globl victory_safe_wide_after",
+    ".globl victory_safe_wide_failed",
+    "victory_safe_wide:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "victory_safe_wide_at:",
+    "cmp rcx, 32",
+    "jb 20f",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + rcx - 32]",
+    "cmp rcx, 64",
+    "jbe 15f",
+    // r8: the destination's start; r9: its last 32 bytes.
+    "mov r8, rdi",
+    "lea r9, [rdi + rcx - 32]",
+    // Up to the next multiple of 32 of the destination (1 to 32 bytes, which
+    // the first store covers).
+    "mov rax, rdi",
+    "and rax, 31",
+    "neg rax",
+    "add rax, 32",
+    "add rdi, rax",
+    "add rsi, rax",
+    "sub rcx, rax",
+    "cmp rcx, 0x40000",
+    "jae 60f",
+    "30:",
+    "cmp rcx, 128",
+    "jb 40f",
+    "vmovdqu ymm2, ymmword ptr [rsi]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm4, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm5, ymmword ptr [rsi + 96]",
+    "vmovdqa ymmword ptr [rdi], ymm2",
+    "vmovdqa ymmword ptr [rdi + 32], ymm3",
+    "vmovdqa ymmword ptr [rdi + 64], ymm4",
+    "vmovdqa ymmword ptr [rdi + 96], ymm5",
+    "add rsi, 128",
+    "add rdi, 128",
+    "sub rcx, 128",
+    "jmp 30b",
+    "40:",
+    "cmp rcx, 32",
+    "jb 50f",
+    "vmovdqu ymm2, ymmword ptr [rsi]",
+    "vmovdqa ymmword ptr [rdi], ymm2",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "jmp 40b",
+    "50:",
+    "vmovdqu ymmword ptr [r8], ymm0",
+    "vmovdqu ymmword ptr [r9], ymm1",
+    "jmp 90f",
+    // Long: past the caches.
+    "60:",
+    "cmp rcx, 128",
+    "jb 70f",
+    "vmovdqu ymm2, ymmword ptr [rsi]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm4, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm5, ymmword ptr [rsi + 96]",
+    "vmovntdq ymmword ptr [rdi], ymm2",
+    "vmovntdq ymmword ptr [rdi + 32], ymm3",
+    "vmovntdq ymmword ptr [rdi + 64], ymm4",
+    "vmovntdq ymmword ptr [rdi + 96], ymm5",
+    "add rsi, 128",
+    "add rdi, 128",
+    "sub rcx, 128",
+    "jmp 60b",
+    "70:",
+    "sfence",
+    "jmp 40b",
+    // 32 to 64 bytes: the two ends.
+    "15:",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + rcx - 32], ymm1",
+    "jmp 90f",
+    // Under 32 bytes: two moves of half the size class, overlapping.
+    "20:",
+    "cmp rcx, 16",
+    "jb 21f",
+    "vmovdqu xmm0, xmmword ptr [rsi]",
+    "vmovdqu xmm1, xmmword ptr [rsi + rcx - 16]",
+    "vmovdqu xmmword ptr [rdi], xmm0",
+    "vmovdqu xmmword ptr [rdi + rcx - 16], xmm1",
+    "jmp 90f",
+    "21:",
+    "cmp rcx, 8",
+    "jb 22f",
+    "mov rax, qword ptr [rsi]",
+    "mov rdx, qword ptr [rsi + rcx - 8]",
+    "mov qword ptr [rdi], rax",
+    "mov qword ptr [rdi + rcx - 8], rdx",
+    "jmp 90f",
+    "22:",
+    "cmp rcx, 4",
+    "jb 23f",
+    "mov eax, dword ptr [rsi]",
+    "mov edx, dword ptr [rsi + rcx - 4]",
+    "mov dword ptr [rdi], eax",
+    "mov dword ptr [rdi + rcx - 4], edx",
+    "jmp 90f",
+    "23:",
+    "test rcx, rcx",
+    "jz 90f",
+    "movzx eax, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "cmp rcx, 2",
+    "jb 90f",
+    "movzx eax, word ptr [rsi + rcx - 2]",
+    "mov word ptr [rdi + rcx - 2], ax",
+    "90:",
+    "vzeroupper",
+    "victory_safe_wide_after:",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_wide_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -141,6 +276,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_wide(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_wide_at();
+    fn victory_safe_wide_after();
+    fn victory_safe_wide_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -340,7 +479,33 @@ pub(crate) fn on() -> bool {
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    unsafe {
+        if wide() {
+            victory_safe_wide(dst, src, len) != 0
+        } else {
+            victory_safe_copy(dst, src, len) != 0
+        }
+    }
+}
+
+/// Whether [`copy`] moves 32 bytes at a time and not with `rep movsb`
+/// (`VICTORY_COPY_WIDE=0`: `rep movsb`, as before). Local, 2026-11-27.
+///
+/// `rep movsb` is as fast as anything where the processor says so (Intel
+/// since Ice Lake, AMD since Zen 3). A Ryzen 7 3700X (Zen 2) does not: there
+/// it copies 9-10 GB/s only if source and destination lie alike in their
+/// 32 bytes, 2.3-3.1 GB/s otherwise, and 256 to 512 bytes at 2 GB/s
+/// (`D:\LEONIDA\tools\copybench.cpp`); 32-byte moves copy 8-16 GB/s there
+/// whatever the two addresses, and 18-19 GB/s past the caches. The copy was
+/// the function most of the submitting thread's time went to (a tenth of it),
+/// and 255 ms of every second over all threads.
+///
+/// What differs for a caller: nothing is written before the first and the
+/// last 32 bytes are read, a fault may leave more or less of the destination
+/// written than `rep movsb` would, and from 256 KiB on the destination is not
+/// in the caches afterwards.
+fn wide() -> bool {
+    crate::toggled!("VICTORY_COPY_WIDE")
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -349,6 +514,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_wide_at as *const () as usize, victory_safe_wide_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_wide_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
@@ -406,6 +575,64 @@ mod tests {
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                 }
             }
+        }
+    }
+
+    /// The copy by 32-byte moves ([`wide`], local): every length up to 300 and
+    /// lengths around its blocks and its long way, at every offset of the two
+    /// in their 32 bytes that matters, and no byte beside them.
+    #[test]
+    fn wide_copies_every_length_and_alignment() {
+        assert!(on());
+        const N: usize = 3 << 20;
+        let (a, b) = (Pages::new(N), Pages::new(N));
+        a.fill();
+        let long = 0x40000usize;
+        let lengths: Vec<usize> = (0..=300)
+            .chain([511, 512, 513, 4095, 4096, 4097, 65535, 65536, 65537])
+            .chain([long - 33, long - 1, long, long + 1, long + 31, long + 32, long + 33, long + 127, long + 128, long + 129, 2 * long + 77, (2 << 20) + 5])
+            .collect();
+        for &len in &lengths {
+            let offsets: &[(usize, usize)] =
+                if len <= 300 { &[(64, 64), (65, 64), (64, 67), (95, 64), (96, 91), (69, 66), (127, 97)] } else { &[(64, 64), (65, 67), (95, 64), (96, 91)] };
+            for &(da, sa) in offsets {
+                // SAFETY: inside the two allocations.
+                unsafe {
+                    std::ptr::write_bytes(b.0.add(da - 64), 0xEE, len + 192);
+                    assert!(victory_safe_wide(b.0.add(da), a.0.add(sa), len) != 0);
+                    let (to, from) = (std::slice::from_raw_parts(b.0, N), std::slice::from_raw_parts(a.0, N));
+                    assert!(to[da..da + len] == from[sa..sa + len], "{len} bytes from +{sa} to +{da}");
+                    assert!(
+                        to[da - 64..da].iter().chain(&to[da + len..da + len + 128]).all(|&x| x == 0xEE),
+                        "bytes beside {len} bytes from +{sa} to +{da}"
+                    );
+                }
+            }
+        }
+        // A destination below its source that overlaps it, as `rep movsb` copies it.
+        for (len, gap) in [(200usize, 1usize), (200, 31), (200, 100), (5000, 7), (long + 100, 64)] {
+            // SAFETY: inside the allocation.
+            unsafe {
+                a.fill();
+                let expect = std::slice::from_raw_parts(a.0.add(4096 + gap), len).to_vec();
+                assert!(victory_safe_wide(a.0.add(4096), a.0.add(4096 + gap), len) != 0);
+                assert!(std::slice::from_raw_parts(a.0.add(4096), len) == &expect[..], "{len} bytes moved down by {gap}");
+            }
+        }
+        // A page that is not there, in the source and in the destination, at
+        // every place a move of the long and of the short way may meet it.
+        a.fill();
+        // SAFETY: pages of our allocations.
+        unsafe {
+            VirtualFree(a.0.add(1 << 20).cast(), 4096, MEM_DECOMMIT);
+            for len in [1usize, 5, 20, 40, 100, 5000, long + 100] {
+                for before in [0usize, 1, 3, 31, 33, 100] {
+                    let from = a.0.add((1 << 20) - before.min(len - 1) - 1);
+                    assert!(victory_safe_wide(b.0, from, len + 1) == 0, "{len} {before}");
+                    assert!(victory_safe_wide(from, b.0, len + 1) == 0, "{len} {before}");
+                }
+            }
+            assert!(victory_safe_wide(b.0, a.0, 1 << 20) != 0);
         }
     }
 

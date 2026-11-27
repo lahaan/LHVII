@@ -189,6 +189,39 @@ pub fn set_raw_views(first: u32) {
     RAW_VIEWS.store(first, std::sync::atomic::Ordering::Relaxed);
 }
 
+// (Local back-port (2026-11-27) of renderer port 5 of the upstream fork (its 3920dc26b,
+// `VICTORY_PORT_CBV=1`): the switch. Every block of the port in this crate and in
+// `victory-gpu`'s `shader_cache.rs` ends at the line below that says so: `victory-gpu`'s
+// `build.rs` keys translations made without the switch on the sources without these blocks.)
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_raw`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`, with renderer port 1's `VICTORY_PORT_CONSTANTS=1`;
+/// off by default): constant buffers are read as raw bytes, a table's (or one picked from the
+/// heap) through the raw twin of its slot ([`raw_views`]), a root one as a root SRV, so that the
+/// host can give the card the title's bytes where they are (on 16 bytes, which a constant buffer
+/// view cannot take) instead of a copy made at every submission. The host's views follow: the
+/// twin of every constant buffer's slot is a raw view of its bytes. Part of the translation: the
+/// shader cache keys on it. Read once: it cannot change while the title runs.
+///
+/// (Ours: without `VICTORY_PORT_CONSTANTS=1` nothing of the title's is in place to give, so the
+/// switch is off then, translations and all; upstream reads `VICTORY_PORT_CBV` alone.)
+pub fn constants_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let one = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+        one("VICTORY_PORT_CBV") && one("VICTORY_PORT_CONSTANTS")
+    })
+}
+
+// (End of the local back-port of renderer port 5.)
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]

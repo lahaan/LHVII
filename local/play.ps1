@@ -31,11 +31,21 @@ param(
     # now would take the changed source).
     # upstream: avatarmanz/VIctory-7900XTX main (commit 2de9980, 2026-11-26) in D:\LEONIDA\upstream-av, built with
     # cargo build --locked --profile diag -p victory --features diagnostics. Has the VICTORY_PORT_* switches.
-    [ValidateSet('diag', 'zen2', 'upstream')][string]$Build = 'zen2',
+    # lean (2026-11-27): the zen2 code without the diagnostics feature (no counting of allocations, no timers around
+    # every step, no frame account): target\lean, built with
+    # $env:RUSTFLAGS='-Ctarget-cpu=znver2'; cargo build --locked --profile lean -p victory
+    # pgo: the same built with a profile of a run (tools\pgo.ps1), in target\pgo.
+    # target\lean is the default since 2026-11-27 (second round): 1-2 fps faster than zen2 with the same source. It has
+    # no diagnostics (no copystat lines, no VICTORY_AB, VICTORY_PROFILE or VICTORY_TIMELINE): -Build zen2 for those.
+    [ValidateSet('diag', 'zen2', 'upstream', 'lean', 'pgo', 'pgo-gen', 'next', 'ref')][string]$Build = 'lean',
     # Keeps VIctory's submitting thread (victory-submit) on physical core 7 (logical 14-15, mask c000), where the
     # title pins none of its threads (D:\LEONIDA\tools\pin.exe). Measured 2026-11-26: steady stretch the same, the
     # streaming stretch's worst 5 s never below 4.5 fps in 3 runs (2.2-6.1 without); not proven.
     [switch]$PinSubmit,
+    # Turns off what was changed on 2026-11-27 (the copies by 32-byte moves, the reuse of rounds over the heaps'
+    # records, the unwatched memory compared before it is copied, VICTORY_LAND_ECHO): the settings of 2026-11-26 with
+    # the same binary. For telling whether a fault is one of those changes'.
+    [switch]$Plain,
     [hashtable]$More = @{}
 )
 $victory = if ($Build -eq 'upstream') { Join-Path $PSScriptRoot 'upstream-av\target\diag\victory.exe' }
@@ -61,11 +71,37 @@ $settings = @{
     # stretch of the test went from 10-12 to 12.8-15 frames a second. '0' in -More turns it off.
     VICTORY_ASYNC_SUBMIT = '1'
 }
-if ($Safe -or -not $Fast) {
-    $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
-} else {
-    $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
+# VICTORY_LAND_ECHO was '0' here (the fork's -Safe set) until 2026-11-27. On (the fork's own default) it stops what a
+# landing brought down from the card from going up again: measured in one run, switched every 8 s (VICTORY_AB), the
+# steady stretch's frame 51.4/53.9 ms off, 49.2/52.3 ms on. With the local change to unwatched memory
+# (VICTORY_WHOLE_WIDE) it also covers a 21 MB buffer of the title's heap that went up and down whole every frame.
+$settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '1'
+# Added 2026-11-27 (second round), each measured on this PC in the trial's scenes; -Plain turns them off:
+# - VICTORY_SOFT_VIEWS=copies: the views of the title's batch page-mapping copies are kept in the layer's books and
+#   mapped only when touched (ported from the fork Op-lite/victory-scarlett). The streaming stretch runs at 12-17 fps
+#   instead of 7-11; its check mode (=verify) found no differing page.
+# - VICTORY_PORT_CONSTANTS=1: upstream's renderer port 1, the title's 185 MB constants heap read by the card in
+#   place (no uploads, no fills). Steady stretch 21-22 fps instead of 19-21; the submitting thread runs 45 ms a frame
+#   instead of 50.
+# - The three draw-table switches below showed no gain in in-run comparisons (within 3 % either way): off.
+$settings.VICTORY_SOFT_VIEWS = 'copies'; $settings.VICTORY_PORT_CONSTANTS = '1'
+$settings.VICTORY_BUFFER_VIEWS = '0'; $settings.VICTORY_RETIRE_BATCH = '0'; $settings.VICTORY_STATE_ROOM = '0'
+# - VICTORY_PORT_CBV=1: upstream's renderer port 5 on top of port 1: translated shaders read constant buffers as raw
+#   bytes where the title has them (7,500 tables' constant buffers a frame no longer copied). Median of three runs
+#   each 17.2-17.5 against 16.4-17.1 without. The first run with it translates every shader again (half a minute at
+#   2 fps once the world starts loading); those translations are kept apart from the others.
+# - VICTORY_PORT_JOURNAL=1 with VICTORY_HEAP_SYNC_REUSE=0: upstream's renderer port 7 decides which round over the
+#   heaps' records a submission may take (it knows of waits met later and of the layer's own writes into a heap);
+#   the local reuse of 2026-11-27 morning did not, and a review found it could take a round that began too early.
+$settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_PORT_JOURNAL = '1'; $settings.VICTORY_HEAP_SYNC_REUSE = '0'
+if ($Fast -and -not $Safe) {
     $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+}
+if ($Plain) {
+    $settings.VICTORY_COPY_WIDE = '0'; $settings.VICTORY_HEAP_SYNC_REUSE = '0'; $settings.VICTORY_WHOLE_WIDE = '0'
+    $settings.VICTORY_LAND_ECHO = '0'
+    $settings.Remove('VICTORY_SOFT_VIEWS'); $settings.Remove('VICTORY_PORT_CONSTANTS'); $settings.Remove('VICTORY_PORT_CBV'); $settings.Remove('VICTORY_PORT_JOURNAL')
+    foreach ($k in 'KEEP_QUICK', 'TWIN_LOOK', 'COPY_BATCH', 'VIEWS_SHARDED', 'BACK_NO_WAIT', 'FOUND_LOOSE') { $settings["VICTORY_$k"] = '0' }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($WindowMax) { $settings.VICTORY_WINDOW_MAX = $WindowMax }
@@ -77,7 +113,9 @@ Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-O
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $env:VICTORY_GAME_DIR = $gameDir
 # Warnings, plus the memory line every few seconds (private bytes, RAM free, commit left).
-if (-not $env:VICTORY_LOG -and -not $env:RUST_LOG) { $env:VICTORY_LOG = 'victory_gpu::copystat=info,warn' }
+# (Since 2026-11-27 also each save the title writes: "game save written container=... bytes=...". The big one is
+# the container SARC0015; "Player" is a 2 KB file rewritten at every start.)
+if (-not $env:VICTORY_LOG -and -not $env:RUST_LOG) { $env:VICTORY_LOG = 'victory_gpu::copystat=info,victory_hle::modules::xgamesave=info,warn' }
 $env:NO_COLOR = '1'
 
 # The world takes 25-35 GB for the title alone. With less commit (RAM + page file) than that

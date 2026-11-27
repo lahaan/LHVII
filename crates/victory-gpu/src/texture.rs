@@ -1388,7 +1388,15 @@ impl Staging {
             }
             return size;
         }
-        if through_copy() {
+        // (soft views) A texture with pages in views the runtime keeps in its
+        // books alone has no memory to read in place there: it is read in
+        // place where the section's lasting view shows those pages, if they
+        // follow each other there (`crate::watch::soft_place`, which `_mapped`
+        // keeps there until the read below is done), else through the copy.
+        // `_mapped` is held: no view becomes one of those meanwhile either.
+        let place = crate::watch::soft_any(self.memory as usize, size)
+            .then(|| crate::watch::soft_place(self.memory as usize, size));
+        if through_copy() || place.is_some_and(|p| p.is_none()) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1404,9 +1412,11 @@ impl Staging {
                 size
             });
         }
+        // (soft views) `memory`: the lasting view's (above), else the title's.
+        let memory = place.flatten().map_or(self.memory, |p| p as *const u8);
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
-        let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        let tiled = unsafe { std::slice::from_raw_parts(memory, size) };
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1739,7 +1749,12 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            // (soft views) A view in the runtime's books alone is there, as
+            // far as the title goes (its pages are committed).
+            if valid
+                || crate::watch::soft_any((page + i) * KERNEL_PAGE, 1)
+                || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte)
+            {
                 there += 1;
             } else if all {
                 return (there, of);

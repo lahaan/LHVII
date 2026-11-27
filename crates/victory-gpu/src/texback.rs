@@ -114,7 +114,23 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
+        // (Local, 2026-11-27, not upstream.) Not waited for while the runtime
+        // changes a mapping (`VICTORY_BACK_NO_WAIT=0`: waited for, as
+        // before). This runs on a recording thread, at the first write of
+        // such a texture in a list (`State::tables`), and the change holds
+        // the lock over its system calls, milliseconds while the world
+        // streams: the five recording threads waited there 76 to 104 ms of
+        // every second, heavy views on a Ryzen 7 3700X. Nothing here reads
+        // title memory (the texture's place is our own record of it). A
+        // ticket made during a change is put out by that change's
+        // `remapped` if it is made before it (its texels are then not
+        // copied back, as for any change of the texture's pages after its
+        // ticket), else it is as one made after the change.
+        let _mapping = if crate::toggled!("VICTORY_BACK_NO_WAIT") {
+            crate::watch::title_memory_reading_now()
+        } else {
+            Some(crate::watch::title_memory_reading())
+        };
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
@@ -137,6 +153,59 @@ pub(crate) struct Back {
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+}
+
+/// Read-back buffers nothing uses, by their size (local, 2026-11-27;
+/// `VICTORY_BACK_POOL=1`, off by default: each list makes its own and lets it
+/// go at its reset, as before).
+///
+/// A list that writes a texture of a kind copied back made a buffer for it and
+/// destroyed it when it was reset: on one PC, in a view of 3,000 draws, 48 ms
+/// of every second making them, 2 to 4 % of each recording thread waiting for
+/// them, 62 ms destroying them at the lists' resets, and most of 92 ms in the
+/// kernel's call that frees an allocation. A [`Back`] is dropped with its
+/// list's steps, when the list is reset: after it has run and landed, so the
+/// buffer is nobody's then. The sizes are few (the kinds are).
+static SPARE: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+
+/// The most kept, in buffers.
+const SPARE_MOST: usize = 256;
+
+/// (`VICTORY_BACK_POOL=1`; off unless asked for: switched every 8 s in one
+/// run it changed no phase's frame time by more than the phases differ among
+/// themselves.)
+fn pooled() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_BACK_POOL") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BACK_POOL").is_some_and(|v| v == "1"))
+}
+
+/// A read-back buffer of `size` bytes: one kept, or a new one.
+fn buffer_of(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    if pooled() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = spare.iter().rposition(|(s, _)| *s == size) {
+            return Some(spare.swap_remove(at).1);
+        }
+    }
+    host.read_back_buffer(size)
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if !pooled() {
+            return;
+        }
+        // SAFETY: a live buffer of ours.
+        let size = unsafe { self.buffer.GetDesc() }.Width;
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < SPARE_MOST {
+            spare.push((size, self.buffer.clone()));
+        }
     }
 }
 
@@ -177,7 +246,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = buffer_of(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

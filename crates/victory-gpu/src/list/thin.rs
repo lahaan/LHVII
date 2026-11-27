@@ -243,7 +243,17 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            // (Local, 2026-11-27, to tell a fault of translations running at
+            // once from one of a recording going from thread to thread:
+            // `VICTORY_THIN_SERIAL=1` translates one piece at a time, whatever
+            // the thread.)
+            static ONE: Mutex<()> = Mutex::new(());
+            static SERIAL: OnceLock<bool> = OnceLock::new();
+            let one = SERIAL
+                .get_or_init(|| std::env::var_os("VICTORY_THIN_SERIAL").is_some_and(|v| v == "1"))
+                .then(|| held(&ONE));
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            drop(one);
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);

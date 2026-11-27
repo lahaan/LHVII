@@ -341,6 +341,90 @@ fn windows() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
 }
 
+// (Local back-port (2026-11-27) of renderer port 1 of
+// avatarmanz/VIctory-7900XTX: its ordering, 631400f, 3e04ca0 and 15c3d0e,
+// down to the next blank line after `in_place_indirect_line`.)
+/// Whether indirect executions whose arguments or count lie in title memory
+/// the card reads in place (renderer port 1, `VICTORY_PORT_CONSTANTS=1`) are
+/// clamped alone, right before they run (`VICTORY_PORT_CONSTANTS_ORDER`; `=0`:
+/// in batches and windows as any other).
+///
+/// A batch or a window clamps records ahead: in the pass recorded where it
+/// was opened, before the commands between it and the execution that reads
+/// the record. For a host copy that is fine, its bytes are the title's of
+/// the submission. Where the card reads the title's memory in place, the
+/// records the title's culling passes write between the two are read before
+/// they are written: the execution draws the records of an earlier frame,
+/// or none. With port 1 on, palms and trees in the boat mission's cutscene
+/// were missing for runs of frames while the camera moved (runs pop-5,
+/// pop-11 to pop-13), and with ports 1 and 5 off they were not (pop-10;
+/// POPIN.md).
+fn in_place_order() -> bool {
+    crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
+}
+
+/// With [`in_place_order`]: such executions never in a batch (unset or
+/// `VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`: the palms stayed in every frame,
+/// run pop-14). `=0`: in a batch opened after the last shader that may
+/// write buffers; not enough, the palms still came and went (run pop-15).
+fn in_place_alone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_none_or(|v| v != "0"))
+}
+
+/// Since the last line: indirect executions with arguments in place, those
+/// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
+static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(feature = "diagnostics")]
+static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// An indirect execution of `kind` with its arguments at `arguments` in place.
+fn in_place_indirect(arguments: u64, kind: u32) {
+    IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
+    IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
+    // (Local: the ranges in diagnostics builds only; a lock per execution on
+    // the recording threads otherwise.)
+    #[cfg(feature = "diagnostics")]
+    {
+        let slot = match kind {
+            2 => 1,
+            10 => 2,
+            _ => 0,
+        };
+        let mut ranges = IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        ranges.entry(arguments >> 20).or_default()[slot] += 1;
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (arguments, kind);
+}
+
+/// With the frame line: indirect executions with arguments in place per
+/// frame over `frames`, and the ranges most of them came from.
+pub(crate) fn in_place_indirect_line(frames: f64) {
+    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
+    if all == 0 {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(not(feature = "diagnostics"))]
+    let ranges = std::collections::BTreeMap::<u64, [u64; 3]>::new();
+    let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
+    by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
+    let top: Vec<String> = by
+        .iter()
+        .take(6)
+        .map(|(mb, n)| format!("{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh", mb << 20, n[0] as f64 / frames, n[1] as f64 / frames, n[2] as f64 / frames))
+        .collect();
+    tracing::info!(
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER); from {} ranges of 1 MiB, the busiest: {}",
+        all as f64 / frames,
+        alone as f64 / frames,
+        by.len(),
+        top.join("; ")
+    );
+}
+
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
 /// or in windows ([`windows`])).
@@ -471,9 +555,22 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
-    /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
+    /// This recording, for [`crate::descriptor::host::HostHeap::make_listed_into`]
     /// (0: it has none yet).
     recording: u64,
+    /// (Local, 2026-11-27) The descriptor copies of the table being made,
+    /// made in one call when it is ([`crate::descriptor::host::copy_batch`]);
+    /// kept between tables for its room.
+    copies: crate::descriptor::host::CopyBatch,
+    /// (Local, 2026-11-27, from the fork, `VICTORY_TABLE_MEMO`) Table entries
+    /// made readable in this list, by what they are ([`EntryKey`]): the epoch
+    /// the list had after it, whether it read the depth target the draw
+    /// tests, and what it saw ([`Seen`]).
+    entry_memo: std::collections::HashMap<EntryKey, (u64, bool, Seen), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// (`VICTORY_TABLE_MEMO`) Root views brought up to date in this list:
+    /// (address, kind, host copy's number; 0 for [`root_view`]) -> (epoch
+    /// after, host copy's number, host address).
+    view_memo: std::collections::HashMap<(u64, u8, u64), (u64, u64, Option<u64>), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Drop for State {
@@ -504,6 +601,9 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        // (Local, 2026-11-27, `VICTORY_TABLE_MEMO`) What this list did.
+        self.entry_memo.clear();
+        self.view_memo.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1038,7 +1138,35 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        // (Local, 2026-11-27, not upstream.) The tables of the list's tables
+        // kept, emptied, for the next recording, with the room they grew to
+        // (`VICTORY_STATE_ROOM=0`: made anew, as before). Made anew, each
+        // list grew them again from nothing, draw by draw (their rehashing
+        // and the allocator's growing showed under `State::tables` in the
+        // heaviest stable scene). What they held goes as before: the dynamic
+        // slots are given back as the old state's drop gave them back, the
+        // rest is dropped with the emptying.
+        if crate::toggled!("VICTORY_STATE_ROOM") {
+            let mut old = std::mem::take(self);
+            for (heap, first, n) in old.dynamic.drain(..) {
+                crate::descriptor::release_dynamic(heap, first, n);
+            }
+            old.fresh_tables.clear();
+            old.root_srv_slots.clear();
+            old.root_uav_slots.clear();
+            old.entry_memo.clear();
+            old.view_memo.clear();
+            std::mem::swap(&mut self.fresh_tables, &mut old.fresh_tables);
+            std::mem::swap(&mut self.root_srv_slots, &mut old.root_srv_slots);
+            std::mem::swap(&mut self.root_uav_slots, &mut old.root_uav_slots);
+            std::mem::swap(&mut self.entry_memo, &mut old.entry_memo);
+            std::mem::swap(&mut self.view_memo, &mut old.view_memo);
+            std::mem::swap(&mut self.dynamic, &mut old.dynamic);
+            std::mem::swap(&mut self.copies, &mut old.copies);
+            drop(old);
+        } else {
+            *self = State::default();
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -1787,7 +1915,9 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    // (Local, 2026-11-27, `VICTORY_TABLE_MEMO`) Once per list
+                    // while nothing changes ([`State::root_view_memo`]).
+                    let Some(mut gpu) = self.root_view_memo(list, address, srv) else {
                         continue;
                     };
                     if biased {
@@ -1881,12 +2011,15 @@ impl State {
             }
             Some(s)
         };
+        // (Local, 2026-11-27: by value, so that `ready` does not hold `self`.)
+        #[cfg(feature = "diagnostics")]
+        let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
+                crate::host::wide_write(a, len, pipeline);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -1950,7 +2083,11 @@ impl State {
                 (index, shadow)
             }
         };
-        if let Some((a, s)) = &shadow {
+        // (Local, 2026-11-27, `VICTORY_TABLE_MEMO`) Once per list while
+        // nothing changes ([`State::root_ready_memo`]).
+        if let Some((a, s)) = &shadow
+            && !self.root_ready_memo(list, (*a, 3 + u8::from(writes)), s.id(), |_| ready(*a, s))
+        {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
@@ -2036,7 +2173,11 @@ impl State {
         // As for root descriptors (`root_view`): all that is left of the
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
+        // (Local, 2026-11-27, `VICTORY_TABLE_MEMO`) Once per list while
+        // nothing changes ([`State::root_ready_memo`]).
+        if let Some((a, s)) = &shadow
+            && !self.root_ready_memo(list, (*a, 2), s.id(), |list| s.refresh(list, *a, s.left(*a)))
+        {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
@@ -3592,8 +3733,8 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -3603,15 +3744,180 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+        // (Local, 2026-11-27, `VICTORY_TABLE_MEMO`) Done earlier in the list,
+        // nothing changed since, and the host slot is still made from this
+        // record (so `mirror` would do nothing either): left as it is.
+        let memo = self.entry_begin(list, handle, u.kind, || host.made_from(index, handle));
+        if matches!(memo, EntryMemo::Skip) {
+            return;
+        }
+        let view = host.mirror(index, handle, true);
+        if let Some(view) = &view {
+            readable(list, u.kind, view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
+            if crate::descriptor::host::is_texture_view(view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
             }
         }
+        self.entry_end(list, memo, view.as_ref());
+    }
+
+    /// (Local, 2026-11-27, from the fork, `VICTORY_TABLE_MEMO`) Before a
+    /// table entry at `handle` read as `kind` is made readable: skip it if
+    /// this list made the same entry (the same descriptor bytes, read the same
+    /// way) readable, nothing changed in the list since, what it saw stands
+    /// ([`copy_stands`]) and `stands` says so too; what it does then (its
+    /// views, refreshes, texture states, twins) is all done, and every change
+    /// changes the epoch ([`table_memo`]).
+    fn entry_begin(&mut self, list: &HostList, handle: u64, kind: ResourceType, stands: impl FnOnce() -> bool) -> EntryMemo {
+        let mode = table_memo();
+        if mode == 0 {
+            return EntryMemo::Off;
+        }
+        // SAFETY: a descriptor slot in title memory, of which `mirror` and
+        // `record_at` read as much. (The fork took all 32 bytes; the record
+        // is the first 12, and what the slot shows is the record's view.)
+        let bytes = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let tested = TESTED_DEPTH.get();
+        let key = (handle, bytes, kind, STORES.get(), tested.0);
+        let epoch = list.epoch();
+        memo_count(0);
+        let (hit, depth_hit) = match self.entry_memo.get(&key) {
+            Some(&(e, depth, seen)) if e == epoch && copy_stands(seen, handle) && stands() => (true, depth),
+            _ => (false, false),
+        };
+        if hit {
+            memo_count(1);
+            if mode == 1 {
+                if depth_hit {
+                    TESTED_DEPTH.set((tested.0, true));
+                }
+                return EntryMemo::Skip;
+            }
+        }
+        TESTED_DEPTH.set((tested.0, false));
+        // (Whether the entry's upload is put off for want of room, below.)
+        let _ = crate::residency::take_staging_deferred();
+        EntryMemo::Do { key, hit, epoch, depth_before: tested, depth_hit }
+    }
+
+    /// (Local, 2026-11-27, `VICTORY_TABLE_MEMO`) After the entry of
+    /// [`State::entry_begin`], which saw `view`: remembered, unless its view
+    /// is not to be ([`memo_copy`]) or its upload was put off for want of
+    /// room (then the next draw tries again, as listed views do).
+    fn entry_end(&mut self, list: &HostList, memo: EntryMemo, view: Option<&View>) {
+        let EntryMemo::Do { key, hit, epoch, depth_before, depth_hit } = memo else {
+            return;
+        };
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+        let deferred = crate::residency::take_staging_deferred();
+        if deferred {
+            // (For whoever asks after: the listed views do.)
+            crate::residency::note_staging_deferred();
+        }
+        if hit {
+            // Verify: the whole path of an entry the memo would have left.
+            if list.epoch() != epoch {
+                memo_count(2);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 20 {
+                    tracing::warn!(
+                        handle = format_args!("{:#x}", key.0),
+                        kind = ?key.2,
+                        stores = key.3,
+                        tested = format_args!("{:#x}", key.4),
+                        ?view,
+                        "table memo (verify): a remembered entry's whole path changed the list"
+                    );
+                }
+            }
+            if depth != depth_hit {
+                memo_count(3);
+            }
+        }
+        if self.entry_memo.len() >= 1 << 16 {
+            self.entry_memo.clear();
+        }
+        match view.and_then(memo_copy).filter(|_| !deferred) {
+            Some(seen) => {
+                self.entry_memo.insert(key, (list.epoch(), depth, seen));
+            }
+            None => {
+                self.entry_memo.remove(&key);
+            }
+        }
+    }
+
+    /// (Local, 2026-11-27, from the fork, `VICTORY_TABLE_MEMO`) [`root_view`],
+    /// once per list for the same address and kind while nothing changes in
+    /// the list and the address finds the same host copy (one made since,
+    /// after a mapping change of memory the title's own, is bound instead).
+    fn root_view_memo(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
+        let mode = table_memo();
+        if mode == 0 {
+            return root_view(list, address, srv);
+        }
+        let key = (address, u8::from(srv), 0);
+        let epoch = list.epoch();
+        memo_count(4);
+        let known = self.view_memo.get(&key).copied().filter(|&(e, copy, _)| {
+            e == epoch && crate::shadow::find(address, 1).is_some_and(|s| s.id() == copy)
+        });
+        if let Some((_, _, gpu)) = known {
+            memo_count(5);
+            if mode == 1 {
+                return gpu;
+            }
+        }
+        let gpu = root_view(list, address, srv);
+        if let Some((_, _, was)) = known
+            && (list.epoch() != epoch || was != gpu)
+        {
+            memo_count(6);
+        }
+        if self.view_memo.len() >= 1 << 14 {
+            self.view_memo.clear();
+        }
+        // (The copy `root_view` found, which a refresh holds for the list.)
+        let copy = crate::shadow::find(address, 1).map_or(0, |s| s.id());
+        self.view_memo.insert(key, (list.epoch(), copy, gpu));
+        gpu
+    }
+
+    /// (Local, 2026-11-27, from the fork, `VICTORY_TABLE_MEMO`) Whether the
+    /// bringing up to date of a root view's host copy `copy` (`key`: address
+    /// and kind) was done earlier in the list with nothing changed since, so
+    /// that `whole` need not run (verify: `whole` runs here, and what it
+    /// changed is counted). False: the caller runs it.
+    fn root_ready_memo(&mut self, list: &HostList, key: (u64, u8), copy: u64, whole: impl FnOnce(&HostList)) -> bool {
+        let mode = table_memo();
+        if mode == 0 {
+            return false;
+        }
+        let key = (key.0, key.1, copy);
+        let epoch = list.epoch();
+        memo_count(4);
+        let known = self.view_memo.get(&key).is_some_and(|&(e, _, _)| e == epoch);
+        if !known {
+            // The caller does it: a refresh and a declared write are steps
+            // of their own (once per list), no change of the epoch.
+            if self.view_memo.len() >= 1 << 14 {
+                self.view_memo.clear();
+            }
+            self.view_memo.insert(key, (epoch, copy, None));
+            return false;
+        }
+        memo_count(5);
+        if mode == 2 {
+            whole(list);
+            if list.epoch() != epoch {
+                memo_count(6);
+            }
+        }
+        true
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -3727,9 +4033,17 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                    // (Local, 2026-11-27, `VICTORY_TABLE_MEMO`) Done earlier in
+                    // the list, nothing changed since: left as it is.
+                    let memo = self.entry_begin(list, handle, u.kind, || true);
+                    if matches!(memo, EntryMemo::Skip) {
+                        continue;
                     }
+                    let view = crate::descriptor::view(handle);
+                    if let Some(view) = &view {
+                        readable(list, u.kind, view);
+                    }
+                    self.entry_end(list, memo, view.as_ref());
                 }
                 for k in selected {
                     if group.entry(k).is_some() {
@@ -3768,7 +4082,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -3788,6 +4102,14 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // (Local, 2026-11-27) The copies of this table's views of the
+            // list, made in one call once its slots are all done
+            // ([`crate::descriptor::host::copy_batch`]; off: each at once),
+            // and the views' resources held by the list
+            // ([`crate::descriptor::host::list_hold`]; off: by each slot).
+            let mut copies = std::mem::take(&mut self.copies);
+            let batched =
+                copies.begin(crate::descriptor::host::copy_batch(), crate::descriptor::host::list_hold());
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -3796,7 +4118,8 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) =
+                        host.make_listed_into(recording, words, index, batched.then_some(&mut copies))
                 {
                     let kind = group
                         .entry(k)
@@ -3809,15 +4132,38 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-                            let _ = crate::residency::take_staging_deferred();
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
+                        } else {
+                            // (Local, 2026-11-27, `VICTORY_TABLE_MEMO_SLOTS`) The
+                            // same entry made readable earlier in the list,
+                            // nothing changed since: left as it is.
+                            let memo = if table_memo_slots() {
+                                self.entry_begin(list, table + u64::from(k) * 32, kind, || true)
+                            } else {
+                                EntryMemo::Off
+                            };
+                            let view = if matches!(memo, EntryMemo::Skip) {
+                                None
+                            } else {
+                                crate::descriptor::host::listed_view(recording, words)
+                            };
+                            if let Some(view) = &view {
+                                let _ = crate::residency::take_staging_deferred();
+                                let tested = TESTED_DEPTH.get();
+                                TESTED_DEPTH.set((tested.0, false));
+                                readable(list, kind, view);
+                                let depth = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                let deferred = crate::residency::take_staging_deferred();
+                                if kind == ResourceType::Srv && !deferred {
+                                    listed.ready = (list.epoch(), tested.0, depth);
+                                }
+                                if deferred && matches!(memo, EntryMemo::Do { .. }) {
+                                    // (For `entry_end`, which then does not
+                                    // remember it.)
+                                    crate::residency::note_staging_deferred();
+                                }
                             }
+                            self.entry_end(list, memo, view.as_ref());
                         }
                     }
                     if let Some(title) = title_first
@@ -3838,6 +4184,26 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // (Local back-port (2026-11-27) of renderer port 5:
+                        // title memory in place is the card's to read where it
+                        // is; nothing is copied. Ours: looked for only inside
+                        // renderer port 1's regions, `port_cbv::may_be_in_place`.)
+                        if crate::port_cbv::in_place_on() {
+                            let shadow = crate::port_cbv::may_be_in_place(address, size)
+                                .then(|| crate::shadow::find(address, u64::from(size)))
+                                .flatten()
+                                .filter(|s| s.in_place());
+                            match shadow {
+                                Some(shadow) => {
+                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                        crate::port_cbv::in_place(size);
+                                        continue;
+                                    }
+                                    crate::port_cbv::copied(false);
+                                }
+                                None => crate::port_cbv::copied(true),
+                            }
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -3852,7 +4218,18 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            // (Local, 2026-11-27, `VICTORY_TABLE_MEMO_SLOTS`)
+                            // Made readable earlier in the list, nothing
+                            // changed since: left as it is (the slot is made).
+                            let memo = if table_memo_slots() {
+                                self.entry_begin(list, table + u64::from(k) * 32, kind, || true)
+                            } else {
+                                EntryMemo::Off
+                            };
+                            if !matches!(memo, EntryMemo::Skip) {
+                                readable(list, kind, &view);
+                                self.entry_end(list, memo, Some(&view));
+                            }
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -3876,6 +4253,9 @@ impl State {
                     }
                 }
             }
+            // (Local, 2026-11-27) Before the table is bound.
+            copies.end(list);
+            self.copies = copies;
             made.push((slot, first * 32));
         }
         made
@@ -4250,8 +4630,31 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // (Local back-port (2026-11-27) of renderer port 1 of
+        // avatarmanz/VIctory-7900XTX, its ordering; with the port's switch
+        // off nothing here changes, also not for `VICTORY_INPLACE=2`'s
+        // memory in place.) Renderer port 1: arguments (or their count) in
+        // the title's memory read in place ([`in_place_order`]): clamped
+        // alone, right before their execution, after a wait for every
+        // earlier shader write.
+        let in_place = crate::port::on() && (args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place()));
+        if in_place {
+            in_place_indirect(arguments, kind);
+        }
+        let ordered = in_place && in_place_order();
+        // Alone (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`): no batch at all.
+        // Else a batch that a shader writing buffers was recorded after is
+        // not used: a new one is opened here, after it (what
+        // `VICTORY_INDIRECT_BATCH=1` does for every batch).
+        let alone = ordered && in_place_alone();
+        if ordered {
+            if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
+                self.batch = None;
+            }
+            self.window = None;
+        }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -4267,6 +4670,8 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            // (Local back-port (2026-11-27) of renderer port 1: its ordering.)
+            && !ordered
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -4523,6 +4928,12 @@ impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
 }
 
 impl<T: Copy, const N: usize> Few<T, N> {
+    /// (Local, 2026-11-27) None left.
+    fn clear(&mut self) {
+        self.len = 0;
+        self.many.clear();
+    }
+
     fn push(&mut self, what: T) {
         if self.many.is_empty() && self.len < N {
             self.few[self.len] = what;
@@ -4557,7 +4968,9 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    /// (Local, 2026-11-27: the first few in place, not in a vector of their
+    /// own for every table of every list.)
+    ready: Few<((usize, usize, bool, usize), bool), 2>,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -4565,6 +4978,193 @@ struct FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
+}
+
+/// (Local, 2026-11-27, not upstream.) A switch that is off unless its
+/// variable says `1` (2: `verify`, for a switch with such a mode), read once;
+/// with `VICTORY_AB` naming it (diagnostics builds, `crate::ab`), on (1) and
+/// off while the title runs. For the switches ported from the oplite fork,
+/// which stay off until measured here (`crate::toggled!` is on unless `0`).
+macro_rules! asked_switch {
+    ($name:literal) => {{
+        static MODE: std::sync::OnceLock<Result<u8, u32>> = std::sync::OnceLock::new();
+        let mode = MODE.get_or_init(|| {
+            #[cfg(feature = "diagnostics")]
+            if let Some(bit) = crate::ab::bit($name) {
+                return Err(bit);
+            }
+            Ok(match std::env::var($name).as_deref() {
+                Ok("1") => 1,
+                Ok("verify") => 2,
+                _ => 0,
+            })
+        });
+        match mode {
+            Ok(mode) => *mode,
+            #[cfg(feature = "diagnostics")]
+            Err(bit) => u8::from(crate::ab::on(*bit)),
+            #[cfg(not(feature = "diagnostics"))]
+            Err(_) => 0,
+        }
+    }};
+}
+pub(crate) use asked_switch;
+
+/// (Local, 2026-11-27, ported from the oplite fork's "Fox T") Whether a table
+/// entry made readable earlier in a list is left as it is when nothing in the
+/// list changed since (`VICTORY_TABLE_MEMO=1`; `verify`: such an entry is gone
+/// through all the same, and what that changed is counted and said, which
+/// must be nothing; unset or `0`: off). The fork counted 81 % of some 54,000
+/// table entries a frame as such (its run notes; not measured here).
+///
+/// What [`readable`] does for an entry (refreshes, uploads, texture states,
+/// twins) is done once per list for the same view and reader: each of them
+/// either notes it in the list's deferred work only once (a refresh of a range
+/// refreshed already, an upload the list has recorded) or changes the list's
+/// epoch when it changes anything (`HostList::changed_something`), and a step
+/// that writes title memory changes it too. That is the invariant
+/// `VICTORY_READY_ONCE` and the listed views' `ready` already go by; this
+/// applies it to every table entry, by the entry's bytes in title memory, how
+/// it is read, whether the shader stores and the depth target the draw tests.
+/// Also remembered: the host copy of the texture the entry views (another copy
+/// since is another entry), and of a table the title's own slots are read
+/// from, that the host slot is still made from the entry's record (else the
+/// whole path makes it, as [`crate::descriptor::host::HostHeap::mirror`]
+/// would). A view of a texture the host writes in another format
+/// (`crate::texture::alias`) is never remembered.
+fn table_memo() -> u8 {
+    asked_switch!("VICTORY_TABLE_MEMO")
+}
+
+/// (Local, 2026-11-27, from the fork) With [`table_memo`]: the memo also for
+/// the slots of tables made afresh, the listed views not known ready and the
+/// views made from the title's (`VICTORY_TABLE_MEMO_SLOTS=1`; off unless set).
+fn table_memo_slots() -> bool {
+    table_memo() != 0 && asked_switch!("VICTORY_TABLE_MEMO_SLOTS") != 0
+}
+
+/// (`VICTORY_TABLE_MEMO`) A table entry as [`readable`] takes it: the
+/// descriptor's address and its record in title memory (the 12 bytes that
+/// name its view), how the shader reads it, whether the shader stores, and
+/// the depth target the draw tests.
+type EntryKey = (u64, [u32; 3], ResourceType, bool, usize);
+
+/// What [`State::entry_begin`] says: skip the entry, or do it (and tell
+/// [`State::entry_end`]).
+enum EntryMemo {
+    Off,
+    Skip,
+    Do { key: EntryKey, hit: bool, epoch: u64, depth_before: (usize, bool), depth_hit: bool },
+}
+
+/// (`VICTORY_TABLE_MEMO`) What a remembered entry's work depended on beyond
+/// the list: nothing (a buffer: its refresh is the list's); a texture and its
+/// host copy as it was (another copy, made since, is another entry: its first
+/// use in the list registers it, `HostList::transition`, which holds it, so
+/// its address is no other copy's while the list lives); or a texture placed
+/// in memory, found by the view's memory ([`crate::descriptor::host::placed_texture`]),
+/// and its copy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Seen {
+    Nothing,
+    Texture(usize, usize),
+    Placed(usize, usize),
+}
+
+fn copy_of(r: usize) -> usize {
+    crate::resource::made_copy(r as This).map_or(0, |c| std::sync::Arc::as_ptr(&c) as usize)
+}
+
+/// What an entry of `view` is remembered with ([`Seen`]); `None`: not at all.
+fn memo_copy(view: &View) -> Option<Seen> {
+    let texture = |r: usize| -> Option<(usize, usize)> {
+        if crate::resource::buffer_bytes(r as This).is_some() { None } else { Some((r, copy_of(r))) }
+    };
+    // A view in another format over a texture the card writes: its texels
+    // are copied in when the source was written since the last copy
+    // (`crate::texture::alias`), which no change of the list's says.
+    let aliased = |r: usize| crate::resource::alias_of(r as This).is_some();
+    if let View::Shader(r, _) | View::Unordered(r, _, _) = view
+        && aliased(*r)
+    {
+        return None;
+    }
+    if let View::Placed(..) = view
+        && let Some(View::Shader(r, _) | View::Unordered(r, _, _)) = crate::descriptor::host::placed_texture(view)
+        && aliased(r)
+    {
+        return None;
+    }
+    match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            Some(texture(*r).map_or(Seen::Nothing, |(r, c)| Seen::Texture(r, c)))
+        }
+        View::Constant(..) => Some(Seen::Nothing),
+        View::Placed(..) => match crate::descriptor::host::placed_texture(view) {
+            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => {
+                Some(texture(r).map_or(Seen::Nothing, |(r, c)| Seen::Placed(r, c)))
+            }
+            Some(_) => None,
+            // A buffer in memory (its refresh is the list's), or unordered
+            // access to memory, which `readable` brings nothing for.
+            None => Some(Seen::Nothing),
+        },
+        _ => None,
+    }
+}
+
+/// Whether what a remembered entry at `handle` saw still stands.
+fn copy_stands(seen: Seen, handle: u64) -> bool {
+    match seen {
+        Seen::Nothing => true,
+        Seen::Texture(r, copy) => copy_of(r) == copy,
+        Seen::Placed(r, copy) => crate::descriptor::view(handle).is_some_and(|view| {
+            matches!(
+                crate::descriptor::host::placed_texture(&view),
+                Some(View::Shader(p, _) | View::Unordered(p, _, _)) if p == r
+            ) && copy_of(r) == copy
+        }),
+    }
+}
+
+/// (`VICTORY_TABLE_MEMO`) Since the start: entries looked at, left as they
+/// were; verify: of those, the whole path changed the epoch, or read the
+/// tested depth otherwise; root views looked at, left; verify: changed the
+/// epoch or gave another address. Summed by each thread, 4,096 at a time.
+static MEMO: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+thread_local! {
+    static MEMO_HERE: std::cell::Cell<([u32; 7], u32)> = const { std::cell::Cell::new(([0; 7], 0)) };
+}
+
+fn memo_count(i: usize) {
+    let (mut counts, mut n) = MEMO_HERE.get();
+    counts[i] += 1;
+    n += 1;
+    if n >= 4096 {
+        n = 0;
+        let looked = MEMO[0].load(Ordering::Relaxed);
+        for (total, here) in MEMO.iter().zip(&mut counts) {
+            total.fetch_add(u64::from(std::mem::take(here)), Ordering::Relaxed);
+        }
+        // A line every 4 million entries or so.
+        if looked >> 22 != MEMO[0].load(Ordering::Relaxed) >> 22 {
+            let v: [u64; 7] = std::array::from_fn(|i| MEMO[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "table memo (VICTORY_TABLE_MEMO={}) since the start: table entries {}, left as done earlier in the list {} ({:.1} %); root views {}, left {}; verify, of those left: whole path changed the list {} times, read the tested depth otherwise {}, root views changed the list or the address {} (all must be 0)",
+                table_memo(),
+                v[0],
+                v[1],
+                100.0 * v[1] as f64 / v[0].max(1) as f64,
+                v[4],
+                v[5],
+                v[2],
+                v[3],
+                v[6],
+            );
+        }
+    }
+    MEMO_HERE.set((counts, n));
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

@@ -267,63 +267,124 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
-            }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
-                if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
-                }
-                state = Some(write);
-            }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
-            {
-                last.push(transition(&shadow.buffer, was, read));
-            }
-        }
-        // SAFETY: the caller's; live objects.
+        // SAFETY: the caller's.
         unsafe {
-            if !first.is_empty() {
-                list.ResourceBarrier(&first);
-            }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
-            {
-                list.SetComputeRootSignature(&pass.root);
-                list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
-                    }
-                }
-            }
-            if !last.is_empty() {
-                list.ResourceBarrier(&last);
-            }
+            record_sends(host, list, &self.memory.buffer, &self.copies, |i| {
+                let shadow = &dirty[i].0;
+                let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+                (&shadow.buffer, looked(shadow), hashed)
+            });
         }
     }
 
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+
+    /// The memory, to be kept until the submission has run, and what records
+    /// the sends from it on another thread ([`super::sender`]).
+    pub(super) fn split(self) -> (Memory, Sends) {
+        let Own { memory, copies } = self;
+        let sends = Sends {
+            buffer: memory.buffer.clone(),
+            copies,
+        };
+        (memory, sends)
+    }
+}
+
+/// [`Own`]'s sends without its memory, which its plan keeps (local,
+/// 2026-11-27: for the thread that sends, `VICTORY_SEND_ASIDE`).
+pub(super) struct Sends {
+    buffer: ID3D12Resource,
+    copies: Vec<Copy>,
+}
+
+// SAFETY: a D3D12 object (free-threaded) and plain data, with one owner.
+unsafe impl Send for Sends {}
+
+impl Sends {
+    /// [`Own::record`] for the copies `sides` names, in the order of the dirty
+    /// list the sends were taken from: each copy's card buffer and whether it
+    /// had its "before" when the sends were taken. None is looked at.
+    ///
+    /// # Safety
+    /// As [`Own::record`].
+    pub(super) unsafe fn record(&self, host: &Host, list: &ID3D12GraphicsCommandList, sides: &[(&ID3D12Resource, bool)]) {
+        // SAFETY: the caller's.
+        unsafe { record_sends(host, list, &self.buffer, &self.copies, |i| (sides[i].0, false, sides[i].1)) };
+    }
+}
+
+/// What [`Own::record`] records: the runs of `copies` copied out of
+/// `memory`, the pairs stored by the scatter pass; `side(i)` gives copy `i`'s
+/// buffer on the card, whether it is looked at (in `COPY_DEST`) and whether it
+/// has its "before" (left readable by compute shaders).
+///
+/// # Safety
+/// As [`Own::record`]; `side` answers for every copy.
+unsafe fn record_sends<'a>(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    memory: &ID3D12Resource,
+    copies: &[Copy],
+    side: impl Fn(usize) -> (&'a ID3D12Resource, bool, bool),
+) {
+    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    let (mut first, mut last) = (Vec::new(), Vec::new());
+    // (Each copy's answer once.)
+    let mut buffers: Vec<&ID3D12Resource> = Vec::with_capacity(copies.len());
+    for (i, copy) in copies.iter().enumerate() {
+        let (buffer, looked, hashed) = side(i);
+        buffers.push(buffer);
+        for &(a, from, n) in &copy.runs {
+            // SAFETY: the caller's; live buffers, ranges inside them.
+            unsafe { list.CopyBufferRegion(buffer, a as u64, memory, from, n as u64) };
+        }
+        let mut state = (looked || !copy.runs.is_empty()).then_some(dest);
+        if copy.pairs.1 > 0 {
+            if let Some(was) = state {
+                first.push(transition(buffer, was, write));
+            }
+            state = Some(write);
+        }
+        if let Some(was) = state
+            && hashed
+            && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+        {
+            last.push(transition(buffer, was, read));
+        }
+    }
+    // SAFETY: the caller's; live objects.
+    unsafe {
+        if !first.is_empty() {
+            list.ResourceBarrier(&first);
+        }
+        if let Some(pass) = pass(host)
+            && copies.iter().any(|c| c.pairs.1 > 0)
+        {
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRootShaderResourceView(1, memory.GetGPUVirtualAddress());
+            for (buffer, copy) in buffers.iter().zip(copies).filter(|(_, c)| c.pairs.1 > 0) {
+                list.SetComputeRootUnorderedAccessView(2, buffer.GetGPUVirtualAddress());
+                const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                let (at, words) = copy.pairs;
+                let mut done = 0;
+                while done < words {
+                    let n = (words - done).min(MOST);
+                    let constants = [at as u32 + done * 8, n];
+                    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                    list.Dispatch(n.div_ceil(64), 1, 1);
+                    done += n;
+                }
+            }
+        }
+        if !last.is_empty() {
+            list.ResourceBarrier(&last);
+        }
     }
 }

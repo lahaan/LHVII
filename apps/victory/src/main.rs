@@ -167,8 +167,32 @@ enum Console {
     SeriesS,
 }
 
+/// (Local addition, 2026-11-27, feature `pgo-dump`: only for the build that
+/// counts for profile-guided optimisation, `-Cprofile-generate`.) The title
+/// never ends by itself when its window is closed, so the counts are written
+/// `VICTORY_PGO_DUMP_S` seconds after the start instead of at the end.
+#[cfg(feature = "pgo-dump")]
+fn pgo_dump() {
+    unsafe extern "C" {
+        /// The profiling runtime's: writes the counts so far to the file the
+        /// build named.
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let Some(seconds) = std::env::var("VICTORY_PGO_DUMP_S").ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        // SAFETY: the runtime's own entry for this, callable at any time.
+        let failed = unsafe { __llvm_profile_write_file() };
+        eprintln!("VIctory: the profile's counts written after {seconds} s (result {failed})");
+    });
+}
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    #[cfg(feature = "pgo-dump")]
+    pgo_dump();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

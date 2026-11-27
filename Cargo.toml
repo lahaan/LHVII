@@ -86,3 +86,16 @@ inherits = "release"
 inherits = "diag"
 lto = "fat"
 codegen-units = 1
+
+# Local additions (2026-11-27), not upstream: the zen2 settings in folders of
+# their own, `lean` for a build without the `diagnostics` feature and `pgo`
+# for one optimised with the profile of a run (see docs/local-6900xt.md).
+[profile.lean]
+inherits = "zen2"
+
+[profile.pgo]
+inherits = "zen2"
+
+# A candidate build kept beside the current one (play.ps1 -Build next).
+[profile.next]
+inherits = "zen2"

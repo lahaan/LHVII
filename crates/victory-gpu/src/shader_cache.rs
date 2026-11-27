@@ -85,6 +85,17 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // (Local back-port (2026-11-27) of renderer port 5: constant buffers read as
+        // raw bytes (`VICTORY_PORT_CBV=1`). Only when on, so the translations cached
+        // without it keep their key: `VICTORY_TRANSLATOR` is the fingerprint of the
+        // translator without the port's blocks (`build.rs`), and with the switch the
+        // fingerprint with them is in the key too.)
+        crate::port_cbv::say();
+        if victory_shader::emit::constants_raw() {
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+            bytes.extend_from_slice(env!("VICTORY_TRANSLATOR_PORT_CBV").as_bytes());
+        }
+        // (End of the local back-port of renderer port 5.)
         bytes
     });
     let mut hash = blake3::Hasher::new();
