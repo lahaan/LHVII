@@ -99,7 +99,15 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
+                let Some(at) = reserve(blocks * BLOCK) else {
+                    // (Local, 2026-11-28, from foxhound/nv e69e39c, its
+                    // fallback only.) Better than null, which the title
+                    // throws on, ending the game: its shaders may read zeros
+                    // from this.
+                    static TOLD: std::sync::Once = std::sync::Once::new();
+                    TOLD.call_once(|| tracing::warn!(bytes = len, "an upload from the process heap instead: ray tracing may miss some of it"));
+                    return Some(Upload(Kind::Heap(vec![0; len])));
+                };
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });

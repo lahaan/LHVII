@@ -128,6 +128,25 @@ const HOT_FRAMES: u64 = 64;
 /// the start (the six-star screen of the first seconds, which the hash
 /// never caught changing). `VICTORY_TEXTURE_HOT=0`: every eighth frame
 /// only, as before.
+/// (Local, 2026-11-28.) Every how many frames a guarded texture in view
+/// memory that the guard saw no write to is hashed all the same, for a
+/// write that came through another view of its pages. Eight, as before,
+/// unless `VICTORY_TEXTURE_HASH_8=0`: then `VICTORY_TEXTURE_HASH_EVERY`
+/// (64 unless set). On the RX 6900 XT PC the hashes were 30-45 MB a frame
+/// on the submitting thread (the frame line's "textures" time, 4-10 ms) and
+/// found no change the guard had not seen in any run of 2026-11-27 ("0.0
+/// changes the guard did not see"); a texture that is written that way is
+/// still hashed at every check while it is hot ([`HOT_FRAMES`]).
+fn hash_every() -> u64 {
+    static RARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if crate::toggled!("VICTORY_TEXTURE_HASH_8") {
+        return 8;
+    }
+    *RARE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_EVERY").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(64)
+    })
+}
+
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
@@ -406,6 +425,31 @@ fn fill_unlocked() -> bool {
 /// filled from the pages there ([`fill_unlocked`]), and of them those that
 /// got less than was mapped (their slots are looked at again).
 pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Since the last frame-rate line, exact refreshes (for a bake) that found
+/// the runtime remapping title memory ([`exact_unlocked`]): read whole
+/// through the kernel without waiting, and those that had to wait (a page
+/// was not there).
+pub(crate) static EXACT_UNLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether an exact refresh (the uploads before a bake) that finds the
+/// runtime remapping title memory first reads the texture whole through the
+/// kernel, and waits for the remapping to end only if a page of it is not
+/// there (local, 2026-11-28, from foxhound 3cb7b8f; `VICTORY_EXACT_NO_WAIT=0`:
+/// it always waits, as before; named in `VICTORY_AB` it changes while the
+/// title runs, each refresh asking anew).
+///
+/// A read through the kernel that succeeds got every byte as title memory
+/// holds it at that moment, which is what waiting gave; it fails, rather
+/// than reading something else, where a page is away. (Pages in views the
+/// runtime keeps in its books alone, `VICTORY_SOFT_VIEWS`, are read where the
+/// section's lasting view shows them, as `crate::host::read` reads them for
+/// [`no_wait`].) In that fork's cutscene second waiting made the texture
+/// refreshes 866 ms a frame, 808 of them waiting for title memory to hold
+/// still, with `VICTORY_TEXTURE_NO_WAIT=1`, where only exact refreshes wait.
+fn exact_unlocked() -> bool {
+    crate::toggled!("VICTORY_EXACT_NO_WAIT")
+}
 
 /// Since the last frame-rate line, of texture refreshes on every thread, in
 /// microseconds: waiting for the texture's own lock (another thread is
@@ -1314,13 +1358,12 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every());
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
@@ -1354,6 +1397,22 @@ impl Staging {
                 return self.refresh_unlocked(last, size);
             };
             mapped
+        } else if exact && exact_unlocked() {
+            // (Local, 2026-11-28, from foxhound 3cb7b8f) Read whole through the
+            // kernel while the runtime remaps; waited for only where a page
+            // is not there.
+            match crate::watch::title_memory_reading_now() {
+                Some(mapped) => mapped,
+                None => match self.refresh_exact_unlocked(last, size) {
+                    Some(changed) => {
+                        if changed {
+                            found_blind(last);
+                        }
+                        return size;
+                    }
+                    None => waited(2, crate::watch::title_memory_reading),
+                },
+            }
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
@@ -1467,6 +1526,32 @@ impl Staging {
             last.asked = 0;
             0
         }
+    }
+
+    /// An exact refresh (for a bake) that finds the runtime remapping
+    /// title memory ([`exact_unlocked`]): the texture is read whole through
+    /// the kernel, which needs no lock and fails if a page of it is not
+    /// there; read, it is what title memory holds now, as a read under the
+    /// lock would be. `Some(changed)` if read (and detiled if it changed),
+    /// `None` if a page was missing: then the refresh waits for the lock
+    /// as before. (Local, 2026-11-28, from foxhound 3cb7b8f.)
+    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut changed = false;
+        let read = with_read(size, |read| {
+            if !crate::host::read_into(self.memory, read) {
+                return false;
+            }
+            let hash = digest(read);
+            if last.hash != Some(hash) {
+                last.hash = Some(hash);
+                self.detile(read);
+                changed = true;
+            }
+            true
+        });
+        EXACT_UNLOCKED[usize::from(!read)].fetch_add(1, Relaxed);
+        read.then_some(changed)
     }
 
     /// The first filling of the staging buffer while the runtime is
@@ -1684,12 +1769,52 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
+/// (Local, 2026-11-28, from nv 36c4c37 and 6b3960d) With
+/// `VICTORY_TEXTURE_PASS_TRIMS=1` (`crate::draw::texture_pass_trims`) only of
+/// a texture at an address the title mapped
+/// ([`crate::resource::at_title_address`]): the memory of any other is ours
+/// and all there while it lives. The pass over textures picked by index
+/// asked it of every texture object it took, 20,000-57,000 every 5 seconds
+/// there (nv), most of them read through tables (a question per 256 pages:
+/// 18-111 us for 1-16 MB, milliseconds when the pages had left the working
+/// set), for 66 found not all there in a whole run. Of one at a title
+/// address the runtime's views of physical pages answer where they cover it
+/// ([`all_there`]: one look, under a microsecond).
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     let s = {
         let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    Some((s.read as u64, !ask || committed(s.memory, s.read)))
+    let whole = !ask
+        || if crate::draw::texture_pass_trims() {
+            !crate::resource::at_title_address(resource) || all_there(s.memory, s.read)
+        } else {
+            committed(s.memory, s.read)
+        };
+    Some((s.read as u64, whole))
+}
+
+/// (Local, 2026-11-28, from nv 6b3960d) Whether all of `[at, at + len)` is
+/// mapped: by the runtime's views of physical pages where they cover all of
+/// it (as [`mapped_bytes`] asks), else by asking Windows ([`committed`]).
+/// A view kept in the books alone (`VICTORY_SOFT_VIEWS=copies`: noted as a
+/// view, nothing mapped) is one of those views, and [`committed`] counts its
+/// pages as there too (`readable`): the two answers agree for it. Where the
+/// views cover only part (nv took that as not all there), Windows is asked:
+/// a texture partly in views and partly in plain memory is not taken for one
+/// streaming in.
+fn all_there(at: *const u8, len: usize) -> bool {
+    match by_views().then(|| crate::inplace::shown_bytes(at as usize, len)).flatten() {
+        Some(there) if there >= len as u64 => true,
+        _ => committed(at, len),
+    }
+}
+
+/// Whether how much of title memory is mapped is asked of the runtime's
+/// views of physical pages first (`VICTORY_MAPPED_BY_VIEWS=0`: of Windows).
+fn by_views() -> bool {
+    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
@@ -1805,8 +1930,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).
     // `VICTORY_MAPPED_BY_VIEWS=0`: the host is asked, as before.
-    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
+    if by_views()
         && let Some(there) = crate::inplace::shown_bytes(start, len)
     {
         return there;
@@ -1987,6 +2111,43 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// (Local, 2026-11-28, from nv 6b3960d) Whether memory is all there is
+    /// answered by the runtime's views of physical pages where they cover it,
+    /// and by Windows where they do not; a view in the books alone (soft
+    /// views: noted, nothing mapped) is there by both answers.
+    #[test]
+    fn all_there_asks_the_views_where_they_lie() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: a reservation of our own, its first two blocks committed.
+        let at = unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_READWRITE);
+            VirtualAlloc(at, 2 * BLOCK, MEM_COMMIT, PAGE_READWRITE);
+            at as usize
+        };
+        let there = |len| super::all_there(at as *const u8, len);
+        assert!(there(2 * BLOCK));
+        assert!(!there(3 * BLOCK));
+        // The runtime's views of the first two blocks answer for them.
+        for block in 0..2 {
+            crate::title_memory_view(at + block * BLOCK, BLOCK, 9, (block * BLOCK) as u64);
+        }
+        assert!(there(2 * BLOCK));
+        assert!(!there(3 * BLOCK));
+        // The third block as a soft view: in the books, never mapped.
+        let soft = at + 2 * BLOCK;
+        crate::soft_view_noted(soft, BLOCK, at);
+        crate::title_memory_view(soft, BLOCK, 9, 2 * BLOCK as u64);
+        assert!(there(3 * BLOCK));
+        assert!(super::committed(soft as *const u8, BLOCK), "Windows' answer counts it too");
+        assert!(!there(4 * BLOCK));
+        crate::soft_view_gone(soft, BLOCK);
+        crate::inplace::views_gone(at, 4 * BLOCK);
+        assert!(!there(3 * BLOCK));
+        // SAFETY: our reservation, released whole.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

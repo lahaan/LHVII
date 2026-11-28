@@ -677,6 +677,22 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             // SAFETY: `rsp` is inside this thread's stack.
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
+        } else if image == 0 {
+            // (Local, 2026-11-28.) An entry of a function table registered
+            // without an image base: `RtlVirtualUnwind` reads its unwind data
+            // at image + offset, that is at an address of a few hundred, and
+            // the profiler's thread died there at its first round (read
+            // 0x46f, 0x5c1, 0x2d7: three runs of 2026-11-28). The walk ends
+            // here with what it has.
+            break;
+        } else if !frame_register_in_stack(image as usize, entry.cast(), context, low, high) {
+            // (Local, 2026-11-28.) The function sets up a frame register and
+            // the thread was stopped where that register does not point into
+            // its stack (a prologue, or code that uses the register for
+            // something else): `RtlVirtualUnwind` takes the stack pointer from
+            // it and read at 0x16 in the profiler's thread (the same day's
+            // third lost run). The walk ends here.
+            break;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
@@ -698,6 +714,40 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
+}
+
+/// Whether the frame register that the unwind data of `entry` names (if it
+/// names one) points into the thread's stack `low..high`. The entry: three
+/// dwords (begin, end, unwind data), the last an offset from `image`; a set
+/// low bit there means another entry's data, which is not followed (true).
+/// The unwind data's fourth byte holds the register's number in its low half
+/// (0: none).
+fn frame_register_in_stack(image: usize, entry: *const u32, context: &CONTEXT, low: usize, high: usize) -> bool {
+    // SAFETY: a function table entry the system returned for this image.
+    let data = unsafe { entry.add(2).read_unaligned() };
+    if data & 1 != 0 {
+        return true;
+    }
+    // SAFETY: the unwind data of a function of a loaded image.
+    let register = unsafe { ((image + data as usize) as *const u8).add(3).read() } & 0x0f;
+    let value = match register {
+        0 | 4 => return true,
+        1 => context.Rcx,
+        2 => context.Rdx,
+        3 => context.Rbx,
+        5 => context.Rbp,
+        6 => context.Rsi,
+        7 => context.Rdi,
+        8 => context.R8,
+        9 => context.R9,
+        10 => context.R10,
+        11 => context.R11,
+        12 => context.R12,
+        13 => context.R13,
+        14 => context.R14,
+        _ => context.R15,
+    } as usize;
+    (low..high).contains(&value)
 }
 
 /// `module+rva`, or the bare address.

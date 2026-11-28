@@ -15,6 +15,9 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// (Local, 2026-11-28, from nv 64d4931: `VICTORY_BUFFERS_AHEAD`, off by default.)
+#[cfg(windows)]
+mod ahead;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -43,6 +46,9 @@ mod host;
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+// (Local port (2026-11-28) of Kelvaroq 0041: indirect mesh records launched by the card.)
+#[cfg(windows)]
+mod launch;
 // (Local back-port (2026-11-27) of renderer port 1 of avatarmanz/VIctory-7900XTX.)
 #[cfg(windows)]
 mod port;
@@ -123,6 +129,9 @@ pub fn frame_phase() -> u32 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+// (Local, 2026-11-28, from foxhound 50c15a1.)
+#[cfg(windows)]
+pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

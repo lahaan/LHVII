@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1185,6 +1185,86 @@ mod tests {
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
     }
+
+    /// (Local, 2026-11-28, for foxhound a7b8667's lists left open.) A host
+    /// list left open for the title's reset: the reset that comes with its
+    /// own title call only finds it so and leaves it open; one with a call or
+    /// a change between closes and resets it; one taken to run without a reset
+    /// (`detach`, `Host::execute`) is closed first. Every one records, closes
+    /// and runs after that, and resets again.
+    #[test]
+    fn lists_left_open_for_the_reset() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        if !fresh_open() {
+            return; // VICTORY_FRESH_OPEN=0 in the environment
+        }
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let (src, src_data) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: mappings of 64 KiB.
+        unsafe {
+            src_data.write_bytes(0x5a, 64);
+            out_data.write_bytes(0, 64);
+        }
+        // Records a copy to `at`, closes, runs, and resets as a recycled list is.
+        let runs = |list: &HostList, at: u64| {
+            // SAFETY: an open list; live buffers.
+            unsafe { list.list.CopyBufferRegion(&out, at, &src, 0, 4) };
+            list.close();
+            host.execute(&[list]);
+            // SAFETY: a mapping of 64 KiB.
+            assert_eq!(unsafe { std::slice::from_raw_parts(out_data.add(at as usize), 4) }, &[0x5a; 4]);
+            list.reset();
+        };
+        // Only the reset's own call: left open, nothing undone.
+        let a = host.new_list().unwrap();
+        a.leave_open();
+        a.title_call();
+        assert!(a.still_left_open());
+        assert!(!a.still_left_open(), "the marks go with the asking");
+        runs(&a, 0);
+        let b = host.new_list().unwrap();
+        b.leave_open();
+        b.title_call();
+        b.reset();
+        assert_eq!(b.left_open[0].load(Ordering::Relaxed), 0);
+        runs(&b, 4);
+        // A call or a change between: closed and reset.
+        let c = host.new_list().unwrap();
+        c.leave_open();
+        c.title_call();
+        c.title_call();
+        c.reset();
+        runs(&c, 8);
+        let d = host.new_list().unwrap();
+        d.leave_open();
+        d.changed_something();
+        d.title_call();
+        d.reset();
+        runs(&d, 12);
+        // Taken to run without a reset: closed first, run empty.
+        let e = host.new_list().unwrap();
+        e.leave_open();
+        e.close_if_left_open();
+        assert_eq!(e.left_open[0].load(Ordering::Relaxed), 0);
+        host.execute(&[&e]);
+        e.reset();
+        runs(&e, 16);
+        let f = host.new_list().unwrap();
+        f.leave_open();
+        host.execute(&[&f]);
+        f.title_call();
+        f.reset();
+        runs(&f, 20);
+        // The same list left open again after it ran.
+        a.leave_open();
+        a.title_call();
+        a.reset();
+        runs(&a, 24);
+        // With the debug layer (`VICTORY_D3D12_DEBUG=1`, diagnostics).
+        assert_eq!(host.log_messages(), None);
+    }
 }
 
 /// The batches of clamped records in one scratch buffer
@@ -1243,6 +1323,15 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// The title calls that reached the list (`crate::list::host_list`:
+    /// every call of the title's on its list that may record into it, and
+    /// the list's reset). (Local, 2026-11-28, for [`HostList::leave_open`].)
+    title_calls: std::sync::atomic::AtomicU64,
+    /// Left open and empty, as made or reset, for the title's next reset
+    /// ([`HostList::leave_open`]): that reset finds nothing to undo. Its title
+    /// calls at that reset if nothing comes between, and its epoch now plus
+    /// one (0: not left open). (Local, 2026-11-28, from foxhound a7b8667.)
+    left_open: [std::sync::atomic::AtomicU64; 2],
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1257,6 +1346,33 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// Whether the new host list each of the title's lists gets when it is
+/// submitted is left open for the title's next reset ([`HostList::leave_open`];
+/// `VICTORY_FRESH_OPEN=0`: closed at once and reset again, as before; named in
+/// `VICTORY_AB` it changes while the title runs: only the leaving open asks,
+/// what was left open is found by its marks either way). What runs on the
+/// card is the same: those lists are empty either way. (Local, 2026-11-28,
+/// from foxhound a7b8667.)
+fn fresh_open() -> bool {
+    crate::toggled!("VICTORY_FRESH_OPEN")
+}
+
+/// Since the last frame line: host lists left open ([`fresh_open`]), the
+/// title's resets that found one so and did nothing to it, and those closed
+/// after all (submitted again without a reset, or recorded into before it).
+static FRESH_OPEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`FRESH_OPEN`], for the frame-rate line.
+fn fresh_open_line(frames: f64) {
+    let [open, kept, closed] = [0, 1, 2].map(|i| FRESH_OPEN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if open + kept + closed > 0.0 {
+        tracing::info!(
+            "new host lists for the title's lists left open per frame (VICTORY_FRESH_OPEN=0: closed at once): {open:.1}, \
+             {kept:.1} resets of the title found them so and had nothing to undo, {closed:.2} closed after all"
+        );
+    }
+}
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -3352,6 +3468,48 @@ fn land() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn host_fence_completion_rejects_removed_device() {
+    assert!(!fence_reached(u64::MAX, 1));
+    assert!(!fence_reached(6, 7));
+    assert!(fence_reached(7, 7));
+    assert!(fence_reached(8, 7));
+}
+
+/// (Local, 2026-11-28, from foxhound/nv e205498) Whether a fence's completed
+/// value shows `target` run. `u64::MAX` is not a value the card reaches: it
+/// is what `GetCompletedValue` answers when the device is gone.
+fn fence_reached(completed: u64, target: u64) -> bool {
+    completed != u64::MAX && completed >= target
+}
+
+/// (Local, 2026-11-28, from foxhound/nv e205498) Waits for `target` on
+/// `fence` and reports what went wrong instead of carrying on: a failed wait
+/// used to fall through to the landing step with nothing run, settling
+/// flights off an unsent fence value, and a lost device (a completed value
+/// of `u64::MAX`) made every wait pass at once.
+///
+/// # Safety
+///
+/// `event` is the calling thread's own, never closed while it waits.
+unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    // SAFETY: the caller's fence and event, alive for the whole wait.
+    if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
+        fail(format_args!("{context}: SetEventOnCompletion({target}) failed: {e}"));
+    }
+    // SAFETY: as above.
+    let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    if status != WAIT_OBJECT_0 {
+        fail(format_args!("{context}: fence wait failed: {status:?}"));
+    }
+    // SAFETY: a plain query.
+    let completed = unsafe { fence.GetCompletedValue() };
+    if !fence_reached(completed, target) {
+        fail(format_args!("{context}: fence {completed} did not reach {target}"));
+    }
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -3391,13 +3549,13 @@ fn late_helper() {
         };
         // The card first, without the submission lock: the submitting
         // thread prepares and sends meanwhile.
-        // SAFETY: our fence and event.
-        unsafe {
-            if host.fence.SetEventOnCompletion(target, event).is_ok() {
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(Some(target));
-                WaitForSingleObject(event, INFINITE);
-            }
+        // (Local, 2026-11-28, from foxhound/nv e205498) A failed wait or a
+        // lost device ends the run with its reason ([`wait_host_fence`]).
+        {
+            #[cfg(feature = "diagnostics")]
+            let _card = crate::timeline::card_wait(Some(target));
+            // SAFETY: our fence and event.
+            unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
         }
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -3531,6 +3689,13 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                // (Local, 2026-11-28, as foxhound/nv e205498's message says:
+                // the removed device's `u64::MAX` would land every flight
+                // the card never ran, [`fence_reached`].)
+                if completed == u64::MAX {
+                    drop(line);
+                    fail(format_args!("relay: the fence reads u64::MAX, the device is gone"));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -3557,15 +3722,11 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
+                // (Local, 2026-11-28, from foxhound/nv e205498) A failed wait
+                // or a lost device ends the run with its reason, instead of a
+                // sleep of 1 ms and another try.
                 // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -4216,6 +4377,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                title_calls: std::sync::atomic::AtomicU64::new(0),
+                left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5306,6 +5469,13 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // (Local, 2026-11-28) The title's own host lists run at once
+        // (`crate::queue`'s paths without `late`): one the title submits again
+        // without a reset may be one left open at an earlier submission
+        // (`HostList::leave_open`), which runs closed and empty.
+        for list in runs {
+            list.close_if_left_open();
+        }
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         let _ = self.submit(runs, &[], false, u64::MAX, false);
@@ -6530,6 +6700,9 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        // (Local, 2026-11-28, from foxhound a7b8667: closed, it is no longer
+        // left open for a reset, `HostList::leave_open`.)
+        self.left_open[0].store(0, Ordering::Release);
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -6578,9 +6751,82 @@ impl HostList {
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
+    /// A call of the title's on its list reached this host list
+    /// (`crate::list::host_list`): [`HostList::leave_open`] tells by the count
+    /// whether anything came between it and the title's reset. (Local,
+    /// 2026-11-28.)
+    pub(crate) fn title_call(&self) {
+        self.title_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A new host list for one of the title's lists (`crate::list::detach`),
+    /// open and empty as it was made or reset: left so, for the title's next
+    /// call on its list, a reset, which then has nothing to undo
+    /// ([`fresh_open`]); or closed now, as before. (Local, 2026-11-28, from
+    /// foxhound a7b8667.)
+    ///
+    /// Each of the title's lists got a new host list at every submission,
+    /// closed at once on the thread that submits (an empty list's close, some
+    /// 5 us in the driver, about 200 a frame in that fork's profile) and reset
+    /// again by the title's reset (allocator and list) after the reset that
+    /// made it ready for use. Counted with the live allocators as any list
+    /// (`allocators::Live`); one let go while left open goes as an idle list
+    /// does (open, `list::recycle`).
+    pub(crate) fn leave_open(&self) {
+        if !fresh_open() {
+            self.close();
+            return;
+        }
+        // The marks first: a reset that sees the list left open sees them.
+        // The title's reset reaches the list as a title call of its own
+        // (`crate::list::host_list`) before it asks: one more than now.
+        // (Not so in that fork, which compares with the count as it is now,
+        // and so closed and reset every one of them after all.)
+        self.left_open[1].store(self.epoch() + 1, Ordering::Relaxed);
+        self.left_open[0].store(self.title_calls.load(Ordering::Relaxed) + 1, Ordering::Release);
+        FRESH_OPEN[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A host list taken from one of the title's lists to run
+    /// (`crate::list::detach`, and the title's own host lists run at once by
+    /// `Host::execute`): closed first if it was left open
+    /// ([`HostList::leave_open`]), as when the title submits its list again
+    /// without a reset. It runs closed and empty, as it did. (Local,
+    /// 2026-11-28, from foxhound a7b8667.)
+    pub(crate) fn close_if_left_open(&self) {
+        if self.left_open[0].load(Ordering::Acquire) != 0 {
+            FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
+            self.close();
+        }
+    }
+
+    /// Whether the list is as [`HostList::leave_open`] left it: nothing was
+    /// recorded into it since, as far as its title calls (the reset's own
+    /// only) and its epoch say. It is no longer marked so; one left open that
+    /// something was recorded into is closed here, for the reset that
+    /// follows. (Local, 2026-11-28, from foxhound a7b8667.)
+    fn still_left_open(&self) -> bool {
+        let calls = self.left_open[0].swap(0, Ordering::AcqRel);
+        let epoch = self.left_open[1].swap(0, Ordering::Relaxed);
+        if calls == 0 {
+            return false;
+        }
+        if calls == self.title_calls.load(Ordering::Relaxed) && epoch == self.epoch() + 1 {
+            return true;
+        }
+        FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: our list, open (`close` takes the marks away); what went
+        // into it goes with the reset.
+        let _ = unsafe { self.list.Close() };
+        false
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        // (Local, 2026-11-28, from foxhound a7b8667.) Before the epoch moves
+        // on below.
+        let left_open = self.still_left_open();
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -6617,14 +6863,20 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
-        if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
+        // Open and empty since it was made or last reset: the allocator holds
+        // nothing, the list nothing recorded (`HostList::leave_open`).
+        if left_open {
+            FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            // SAFETY: the list is not executing.
+            let reset = unsafe {
+                self.allocator
+                    .Reset()
+                    .and_then(|()| self.list.Reset(&self.allocator, None))
+            };
+            if let Err(e) = reset {
+                fail(format_args!("a host command list did not reset ({e})"));
+            }
         }
         // Its prelude's last run is over as its own is: the next list that
         // needs one takes it.
@@ -9238,6 +9490,58 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// (Local, 2026-11-28, from nv 8fc2254) The swap chain lets a frame be
+    /// shown at once ([`tearing`]): its flags, kept for ResizeBuffers, which
+    /// may not change them.
+    tearing: bool,
+    /// Presents may ask for that ([`allow_tearing`]); off for the rest of the
+    /// run once one such present is refused.
+    presents_tearing: bool,
+    /// A refused present was logged.
+    present_refused: bool,
+}
+
+/// (Local, 2026-11-28, from nv 8fc2254, its present path only) Whether a
+/// frame is shown as soon as it is presented, not at the screen's next
+/// refresh (`VICTORY_ALLOW_TEARING=1`; off unless `1`, read once; with
+/// `VICTORY_AB` naming it, diagnostics builds, on and off while the title
+/// runs: the swap chain is then made able to, and each present asks or
+/// not). There (nv, NVIDIA PC, 2026-11-28) a window in front, which Windows
+/// shows without its compositor ("independent flip"), had each frame wait
+/// for a refresh with two buffers: frame times rounded up to whole refreshes,
+/// about 2 fps fewer than the same window behind another. On a FreeSync or
+/// G-SYNC screen nothing tears; on others a frame may.
+fn allow_tearing() -> bool {
+    crate::draw::asked_switch!("VICTORY_ALLOW_TEARING") != 0
+}
+
+/// Whether the swap chain is made able to show frames at once: the switch
+/// is on (or `VICTORY_AB` names it) and the system has it
+/// (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`, asked first).
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let asked = allow_tearing() || crate::ab::bit("VICTORY_ALLOW_TEARING").is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let asked = allow_tearing();
+    if !asked {
+        return false;
+    }
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else { return false };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for this feature.
+    let answered = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size_of_val(&allowed) as u32,
+        )
+    };
+    answered.is_ok() && allowed.as_bool()
+}
+
+/// The swap chain's flags for [`tearing`].
+fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9322,14 +9626,19 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        // (Local, 2026-11-28, from foxhound a7b8667.)
+        fresh_open_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if passes + compares > 0.0 {
+            // (Local, 2026-11-28, from foxhound 50c15a1.)
+            let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if passes + compares + wc_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
+                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
@@ -9352,6 +9661,16 @@ impl Meter {
                      {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there), \
                      {filled:.1} first fillings from the pages there (VICTORY_TEXTURE_FILL=0: left empty), {short:.1} of them \
                      with less than was mapped (looked at again)"
+                );
+            }
+            // (Local, 2026-11-28, from foxhound 3cb7b8f.)
+            let [read, waited] =
+                [0, 1].map(|i| crate::texture::EXACT_UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if read + waited > 0.0 {
+                tracing::info!(
+                    "exact texture refreshes (uploads before a bake) that found title memory being remapped, per frame: \
+                     {read:.1} read whole through the kernel without waiting, {waited:.1} waited (a page was not there) \
+                     (VICTORY_EXACT_NO_WAIT=0: all wait)"
                 );
             }
         }
@@ -9469,6 +9788,8 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            // (Local, 2026-11-28, from foxhound/nv aec85ef)
+            let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -9476,7 +9797,8 @@ impl Meter {
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
+                 raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -9623,7 +9945,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -9839,7 +10161,18 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            // (Local, 2026-11-28, from nv 8fc2254) Shown at once, with
+            // `VICTORY_ALLOW_TEARING` ([`allow_tearing`]).
+            let tear = p.presents_tearing && allow_tearing();
+            let shown = p.swap_chain.Present(0, if tear { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            if shown.is_err() && tear {
+                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                p.presents_tearing = false;
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            } else if shown.is_err() && !p.present_refused {
+                p.present_refused = true;
+                tracing::warn!(code = %shown, frame, "a present was refused (said once)");
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9866,6 +10199,15 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            // (Local, 2026-11-28, from nv 8fc2254) A flip-model chain, so it
+            // may take the flag where the system has it.
+            let tearing = tearing(&factory);
+            if tearing || allow_tearing() {
+                tracing::info!(
+                    tearing,
+                    "swap chain: frames shown as soon as presented (VICTORY_ALLOW_TEARING; tearing=false: the system does not offer it)"
+                );
+            }
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -9877,6 +10219,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
@@ -9898,6 +10241,9 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                tearing,
+                presents_tearing: tearing,
+                present_refused: false,
             })
         }
     }
@@ -10038,6 +10384,18 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // (Local, 2026-11-28, from nv 64d4931) One made ahead, if it is of
+        // that size and one is in store (`crate::ahead`, `VICTORY_BUFFERS_AHEAD`).
+        if size == crate::ahead::SIZE
+            && let Some(made) = crate::ahead::shared()
+        {
+            return Some(made);
+        }
+        self.shared_buffer_now(size)
+    }
+
+    /// [`Host::shared_buffer`], made now.
+    pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

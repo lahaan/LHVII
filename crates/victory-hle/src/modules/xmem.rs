@@ -185,6 +185,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // Write-combined: memory the title's CPU writes and does not read (local,
+    // 2026-11-28, from foxhound 50c15a1; for `VICTORY_WC_NO_BACK`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     // (Local back-port (2026-11-27) of renderer port 1 of
     // avatarmanz/VIctory-7900XTX; noted only with its switch on, and in the
     // tests.) (Grand Theft Auto VI asks for its 32-bit heap with kind
@@ -574,6 +579,79 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// (Local, 2026-11-28, from foxhound/nv 108a897) Numbers from here on do not
+/// survive the title's 21-bit `number >> 4` ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+/// (Local, 2026-11-28, from foxhound/nv 108a897) Whether page numbers freed
+/// are given out again once new ones would pass the title's 21 bits
+/// ([`page_run`]). Numbers only grew: past about 124 GiB of allocations over
+/// a run a number came back truncated, unknown to us or naming a live page.
+/// `VICTORY_PAGE_REUSE=0`: they only grow, as before.
+fn page_reuse() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_PAGE_REUSE").is_none_or(|v| v != "0"));
+    *ON
+}
+
+impl Pages {
+    /// The first of `n` numbers for new pages ([`page_run`]).
+    fn take(&mut self, n: usize, reuse: bool) -> Option<usize> {
+        page_run(&mut self.next_page, n, reuse, |number| self.pages.contains_key(&number))
+    }
+}
+
+/// (Local, 2026-11-28, from foxhound/nv 108a897, which takes the lowest run
+/// of freed numbers instead.) The first of `n` numbers, [`FRAMES`] apart, for
+/// new pages, `next` the place after the last given: in order while they fit
+/// the title's 21 bits, as before; past them from [`FIRST_PAGE`] again, the
+/// first run after `next` (and round) of which no number is `live` (a page
+/// the title has now). A number freed is so given again only once the
+/// numbers came round to it, not at once: a stale number in a page list
+/// DirectStorage reads (`dstorage::page_list`) stays unknown, as it was,
+/// instead of naming another allocation's page. `None` if there is no such
+/// run (or `reuse` is off and the numbers ran out of a `usize`).
+fn page_run(next: &mut usize, n: usize, reuse: bool, live: impl Fn(usize) -> bool) -> Option<usize> {
+    let len = n.checked_mul(FRAMES)?;
+    if !reuse {
+        let first = *next;
+        *next = first.checked_add(len)?;
+        if *next > PAGE_LIMIT {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("page numbers pass the title's 21 bits (VICTORY_PAGE_REUSE=0)"));
+        }
+        return Some(first);
+    }
+    if len > PAGE_LIMIT - FIRST_PAGE {
+        return None;
+    }
+    let began = *next;
+    let (mut start, mut wrapped) = (began, false);
+    loop {
+        if start > PAGE_LIMIT - len {
+            if wrapped {
+                return None;
+            }
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("page numbers reach the title's 21 bits: freed ones given again"));
+            (start, wrapped) = (FIRST_PAGE, true);
+        }
+        if wrapped && start > began {
+            return None;
+        }
+        // The highest number of the run a page has: the run starts after it
+        // (so each number is looked at about once however the live ones lie).
+        match (0..n).rev().map(|k| start + k * FRAMES).find(|&number| live(number)) {
+            None => {
+                *next = start + len;
+                return Some(start);
+            }
+            Some(number) => start = number + FRAMES,
+        }
+    }
+}
+
 /// Where the title sees its pages: [`Physical::views`] the other way.
 /// Locked apart from them, and only for a moment ([`PAGES`]).
 #[derive(Default)]
@@ -660,8 +738,8 @@ fn physical() -> MutexGuard<'static, Physical> {
 /// where both are.
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        // Page numbers are opaque to titles.
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -728,8 +806,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    // (Local, 2026-11-28, from foxhound/nv 108a897) Freed numbers again once
+    // new ones would pass the title's 21 bits ([`page_run`]).
+    let Some(first) = table.take(n, page_reuse()) else {
+        drop(table);
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers the title can keep");
+        // SAFETY: checked non-null. The section goes with `section`.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -2742,6 +2827,51 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// (Local, 2026-11-28, after foxhound/nv 108a897's test) Page numbers in
+    /// order while they fit the title's 21 bits; then from the start again,
+    /// past the numbers live pages have, and a number freed only once the
+    /// numbers came round to it; none for a run that fits nowhere; and with
+    /// the switch off they grow as before.
+    #[test]
+    fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        let mut live: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        // As before, while they fit.
+        let mut next = FIRST_PAGE;
+        assert_eq!(page_run(&mut next, 3, true, |p| live.contains(&p)), Some(f(0)));
+        assert_eq!(page_run(&mut next, 2, true, |p| live.contains(&p)), Some(f(3)));
+        assert_eq!(next, f(5));
+        // The last numbers that fit.
+        let mut next = PAGE_LIMIT - 2 * FRAMES;
+        assert_eq!(page_run(&mut next, 2, true, |p| live.contains(&p)), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(next, PAGE_LIMIT);
+        // Then from the start again, past live pages: 0, 1 and 3 live.
+        live.extend([f(0), f(1), f(3)]);
+        assert_eq!(page_run(&mut next, 1, true, |p| live.contains(&p)), Some(f(2)));
+        assert_eq!(page_run(&mut next, 2, true, |p| live.contains(&p)), Some(f(4)));
+        assert_eq!(next, f(6));
+        // A number freed behind the place reached is not given at once.
+        live.remove(&f(0));
+        assert_eq!(page_run(&mut next, 1, true, |p| live.contains(&p)), Some(f(6)));
+        // A run as long as every number there is, with one live: none.
+        let all = (PAGE_LIMIT - FIRST_PAGE) / FRAMES;
+        let mut from = FIRST_PAGE;
+        assert_eq!(page_run(&mut from, all, true, |p| live.contains(&p)), None);
+        assert_eq!(page_run(&mut from, all, true, |_| false), Some(FIRST_PAGE));
+        assert_eq!(page_run(&mut from, all + 1, true, |_| false), None);
+        assert_eq!(page_run(&mut from, usize::MAX, true, |_| false), None);
+        // Every number given fits the title's 21 bits.
+        let mut next = PAGE_LIMIT - FRAMES;
+        let p = page_run(&mut next, 1, true, |_| false).unwrap();
+        assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+        let q = page_run(&mut next, 1, true, |p| p == FIRST_PAGE).unwrap();
+        assert_eq!((q, (q >> 4 & 0x1f_ffff) << 4), (f(1), f(1)));
+        // Switched off: on past the 21 bits, as before.
+        let mut next = PAGE_LIMIT - FRAMES;
+        assert_eq!(page_run(&mut next, 2, false, |_| true), Some(PAGE_LIMIT - FRAMES));
+        assert_eq!(next, PAGE_LIMIT + FRAMES);
     }
 
     #[test]

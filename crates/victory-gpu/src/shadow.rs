@@ -94,6 +94,9 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
+    /// 0 not known yet, 1 no, 2 yes. (Local, 2026-11-28, from foxhound 50c15a1.)
+    wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -423,6 +426,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // (Local, 2026-11-28, from nv 64d4931) The buffers made ahead
+    // (`VICTORY_BUFFERS_AHEAD`) from now on; on the card too if title buffers
+    // of their size get card copies (`VICTORY_CARD_BUFFERS_MIN_KB=64`).
+    crate::ahead::want_card(least <= crate::ahead::SIZE);
     // Only while the card has room: with this copy on it, a fifth of the
     // budget the system gives us must still be free. Copies are made when
     // the world loads, before the textures fill the card; the texture
@@ -461,7 +468,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    // (Local, 2026-11-28, from nv 64d4931) One made ahead, if it is of that
+    // size and one is in store (`crate::ahead`).
+    let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
+    let buffer = ahead.or_else(|| host.uav_buffer(size));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -1580,8 +1590,11 @@ fn workers() -> &'static Workers {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
+                // (Local, 2026-11-28, from nv 80c70b7: `VICTORY_HELPERS_RAISED`.)
+                let mut priority = crate::cores::Priority::new();
                 let workers = WORKERS.get().expect("made above");
                 loop {
+                    priority.keep();
                     let job = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
@@ -1604,6 +1617,27 @@ fn workers() -> &'static Workers {
     workers
 }
 
+/// Whether [`wide`] wakes every kept thread for each call, however few its
+/// jobs (`VICTORY_WIDE_WAKE=all`: as before); else one for each job beyond
+/// the one the caller takes (local, 2026-11-28, from foxhound 8c1fa5d). Named
+/// in `VICTORY_AB` it changes while the title runs: on is the fewer, off all.
+///
+/// A submission's refresh with two copies to refresh woke four threads,
+/// three of which found nothing and slept again: a system call per thread on
+/// the calling thread (2.4 % of the submitting thread in that fork's
+/// profile), and threads woken for nothing take processors from the others.
+/// A kept thread busy meanwhile looks at the queue before it sleeps, and the
+/// caller takes every job nobody took, so no job waits for a thread either
+/// way: the same jobs run.
+fn wake_all() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WIDE_WAKE") {
+        return !on;
+    }
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("VICTORY_WIDE_WAKE").is_ok_and(|v| v.trim() == "all"))
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
@@ -1615,6 +1649,10 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    // (Local, 2026-11-28, from foxhound 8c1fa5d) Kept threads woken: one for
+    // each job beyond the one this thread takes first, at most all of them
+    // ([`wake_all`]).
+    let wake = (jobs.len() - 1).min(wide_threads());
     // (Local, 2026-11-27: the count is a plain number the caller can look at
     // without the lock, so that it can stay awake for the last jobs:
     // `wait_spin`.)
@@ -1634,7 +1672,11 @@ fn wide(jobs: Vec<Job>) {
             }));
         }
     }
-    workers.more.notify_all();
+    if wake >= wide_threads() || wake_all() {
+        workers.more.notify_all();
+    } else {
+        (0..wake).for_each(|_| workers.more.notify_one());
+    }
     loop {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
@@ -2140,6 +2182,95 @@ fn whole_wide() -> bool {
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Title memory the title asked for write-combined (the console's 0x400
+/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
+/// (Local, 2026-11-28, from foxhound 50c15a1, as the rest down to
+/// [`WC_LEFT`]; its `VICTORY_WC_BAR` is not here.)
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title asked for `[at, at + len)` write-combined: its CPU writes the
+/// memory and does not read it (reads of such memory are uncached on the
+/// console, the GDK's read-back memory is cacheable).
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at + len) as u64));
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
+/// write-combined regions in it are forgotten.
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    let (at, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+}
+
+/// Whether all of `[start, start + len)` lies in write-combined title memory
+/// (in one region the title asked for so: regions are hundreds of MB to GB).
+fn is_write_combined(start: u64, len: u64) -> bool {
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    all.iter().any(|&(from, to)| from <= start && start + len <= to)
+}
+
+/// Whether what shaders write into copies in the card's memory of
+/// write-combined title memory stays on the card and is not compared,
+/// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
+/// default; named in `VICTORY_AB` it changes while the title runs, each
+/// declared write asking anew). Only copies of at least
+/// [`wc_no_back_min`], and only where the write watch or the guards say what
+/// the title wrote ([`Shadow::gpu_writes`]).
+///
+/// The write-back of shader writes (hashes after sends, compare passes after
+/// the lists, fetches of the pieces that differ and their merge into title
+/// memory) keeps title memory the newest for the title's CPU. In that fork's
+/// gameplay frame seven of the eight largest ranges compared, about 360 of
+/// 730 MB a frame, lay in the title's write-combined memory (protection
+/// 0x2404: 2.2 and 3.2 GB), and 36 MB a frame of it came back.
+///
+/// What it risks, and why it may hold:
+/// - The title's CPU reading what shaders wrote there reads older bytes.
+///   Write-combined memory is what the CPU writes and the GPU reads; read
+///   back it is uncached on the console too, and results the CPU reads go
+///   to cacheable memory. Small results are read back all the same
+///   ([`wc_no_back_min`]).
+/// - A page the CPU writes goes up whole from title memory (as before) and
+///   so takes back what shaders wrote in the same page since: mixed pages
+///   lose the shaders' bytes (with the write-back they were in title
+///   memory).
+/// - Another host copy of the same bytes (a texture placed there, a title
+///   copy read from title memory at submission) does not see what shaders
+///   wrote. So does a copy made again after this one was let go: it starts
+///   from title memory.
+/// - A phase with it off after one with it on (`VICTORY_AB`) brings back
+///   only what shaders write from then on.
+fn wc_no_back() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WC_NO_BACK") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+/// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all; from foxhound
+/// 2f81d0c). With every copy left, that fork's cutscenes went near black
+/// (small results the title reads back, such as exposure, came back stale:
+/// 3,245 write-combined copies, median 4 KB) while most of the saving is in a
+/// few ranges of hundreds of MB; 1024 kept its picture and the saving.
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1024
+    })
+}
+
+/// Bytes shaders were declared to write in write-combined copies and that
+/// were left on the card ([`wc_no_back`]), since the last frame-rate line.
+pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a refresh of a copy in the card's memory takes, and sends up,
 /// the dwords that title memory changed and no others
@@ -3118,6 +3249,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            wc: AtomicU8::new(0),
             mapped: false,
             place: None,
         }
@@ -3148,9 +3280,52 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // (Local, 2026-11-28, from foxhound 50c15a1 and 2f81d0c) Write-combined
+        // title memory, which the title's CPU does not read
+        // (`VICTORY_WC_NO_BACK`): what shaders write stays on the card. Only
+        // where the write watch or the guards tell what the title wrote (not
+        // in that fork): memory nothing watches is taken whole at every
+        // refresh (`Shadow::copy_unwatched`), which would put the title's
+        // older bytes over what shaders wrote each time a list reads it; and
+        // before the first refresh it is not known yet.
+        if self.card.is_some()
+            && wc_no_back()
+            && self.len >= wc_no_back_min()
+            && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            && self.write_combined()
+        {
+            // (Still written: `crate::host::place` copies from the card's
+            // side of it, not from title memory.)
+            self.written.store(true, Ordering::Relaxed);
+            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether all of the copy's title memory was asked for write-combined
+    /// ([`title_memory_write_combined`]); found once. (Local, 2026-11-28, from
+    /// foxhound 50c15a1.)
+    fn write_combined(&self) -> bool {
+        // 0 unknown, 1 no, 2 yes.
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let wc = is_write_combined(self.start, self.len);
+                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                if wc {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        len = format_args!("{:#x}", self.len),
+                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+                    );
+                }
+                wc
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -3455,7 +3630,11 @@ impl Shadow {
                 return to;
             }
             let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
+            // (Local, 2026-11-28, as foxhound 78e99b9.) Saturating: where the
+            // span does not begin on a piece the first cut ran below zero and
+            // wrapped in a release build, so the first thread compared
+            // nothing and what shaders wrote in its part never came back.
+            at.saturating_sub((start + at) % PIECE).max(from)
         };
         let scan = &scan;
         std::thread::scope(|s| {
@@ -5749,6 +5928,31 @@ pub(crate) fn exact_line(frames: f64) {
         asked as f64 / frames,
         made as f64 / frames
     );
+}
+
+/// (Local, 2026-11-28, from foxhound 50c15a1.)
+#[cfg(test)]
+mod write_combined_tests {
+    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+
+    /// A copy counts as write-combined only inside one such region, and not
+    /// after the region is let go (part of it or the whole allocation).
+    #[test]
+    fn write_combined_regions() {
+        // Addresses of their own: other tests share the registry.
+        let base = 0x7f00_0000_0000usize;
+        title_memory_write_combined(base, 0x100_0000);
+        assert!(is_write_combined(base as u64, 0x1000));
+        assert!(is_write_combined(base as u64 + 0xff_f000, 0x1000));
+        assert!(!is_write_combined(base as u64 + 0xff_f000, 0x2000), "past its end");
+        assert!(!is_write_combined(base as u64 - 0x1000, 0x2000), "before its start");
+        write_combined_freed(base + 0x10_0000, 0x1000);
+        assert!(!is_write_combined(base as u64, 0x1000), "part of it decommitted");
+        let other = base + 0x1000_0000;
+        title_memory_write_combined(other, 0x10_0000);
+        write_combined_freed(other, 0);
+        assert!(!is_write_combined(other as u64, 0x1000), "the allocation released");
+    }
 }
 
 #[cfg(test)]

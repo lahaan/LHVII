@@ -273,6 +273,9 @@ pub(crate) fn begin_sync_heaps_after(stamp: u64) -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
+            // (Local, 2026-11-28, from nv 80c70b7) The submitting thread
+            // waits for its rounds (`VICTORY_HELPERS_RAISED`).
+            let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends.
             struct Over;
@@ -306,6 +309,7 @@ pub(crate) fn begin_sync_heaps_after(stamp: u64) -> SyncedHeaps {
                 // before the round reads anything.
                 r.begun = r.done + 1;
                 drop(r);
+                priority.keep();
                 if asked {
                     last = std::time::Instant::now();
                 }
@@ -729,6 +733,8 @@ pub(crate) fn sync_line(frames: f64) {
     // (Local back-port (2026-11-27) of renderer port 1 of
     // avatarmanz/VIctory-7900XTX: its ordering's line.)
     crate::draw::in_place_indirect_line(frames);
+    // (Local port (2026-11-28) of Kelvaroq 0041: the mesh launch's line.)
+    crate::launch::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -826,15 +832,31 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// `heap`, if that heap still exists; (Local, 2026-11-28, from foxhound/nv
+/// 47747d6) and is still the host heap instance `id` that gave them
+/// ([`host_heap_id`]).
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(first, n);
+        host.release_of(id, first, n);
+    }
+}
+
+/// (Local, 2026-11-28, from foxhound/nv 47747d6) The identity of the host
+/// heap behind the title heap at `heap` (`host::HostHeap::id`; 0 without
+/// one), noted with the dynamic slots a list takes of it
+/// (`crate::draw::State`). The caller holds that heap: it has just taken the
+/// slots of its host heap.
+#[cfg(windows)]
+pub(crate) fn host_heap_id(heap: usize) -> u64 {
+    // SAFETY: a live heap, the caller's.
+    match unsafe { &*(heap as *const Heap) }.host.get() {
+        Some(Some(host)) => host.id(),
+        _ => 0,
     }
 }
 
@@ -1067,6 +1089,12 @@ struct Views {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// (Local, 2026-11-28, from foxhound/nv 89fd936) Entries of views that
+    /// no resource releases (constant buffer views and views of placed
+    /// memory that did not fit a record), oldest first, with the generation
+    /// each was made at: past [`ownerless_cap`] the oldest is freed, so they
+    /// cannot grow for the whole run.
+    ownerless: std::collections::VecDeque<(u32, u32)>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1096,7 +1124,34 @@ static VIEWS_HELD: ViewsCell = ViewsCell(std::cell::UnsafeCell::new(Views {
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
+    ownerless: std::collections::VecDeque::new(),
 }));
+
+/// (Local, 2026-11-28, from foxhound/nv 89fd936) How many table entries of
+/// views without a resource are kept ([`Views::ownerless`]). Once the shapes
+/// of placed views are full (the title makes far more of them than it has
+/// kinds of textures: 4,194,304 after half an hour of play there, before
+/// [`normal_placed`]), every placed view it writes becomes such an entry,
+/// some 15,000 a second: kept for the run they took 16.7 GB after 70 minutes
+/// and the frame rate fell by half (Series S, their PC). A descriptor names
+/// the view it was written with for a frame or a few, so the oldest of a
+/// million are long out of use; one naming a freed entry reads as stale (no
+/// view), as one naming a released resource's view does, and its host slot
+/// is made null when it is next made.
+/// `VICTORY_OWNERLESS_VIEWS=<n>` keeps `n` (0: all, as before).
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1 << 20)
+    })
+}
+
+/// (Local, 2026-11-28) Entries freed past [`ownerless_cap`] since the start,
+/// for the size line ([`views_sizes`]).
+static OWNERLESS_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// (Local, 2026-11-27) Read locks of [`VIEWS`] by thread ([`views_sharded`]),
 /// each on cache lines of its own.
@@ -1308,6 +1363,49 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, ownerless_cap())
+    }
+
+    /// (Local, 2026-11-28, from foxhound/nv 89fd936) [`entry`](Self::entry),
+    /// keeping at most `cap` entries of views without a resource (0: all;
+    /// then none is noted either).
+    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless = cap != 0 && view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = ownerless && !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if fresh {
+            self.ownerless.push_back((words[0], words[1]));
+            while self.ownerless.len() > cap {
+                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    /// (Local, 2026-11-28, from foxhound/nv 89fd936) Frees entry `i` if it
+    /// still holds the view it had at `generation` (it may have been freed
+    /// and made again for another view since), as [`forget`] frees the
+    /// entries of a released resource.
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+        if OWNERLESS_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::info!(
+                kept = ownerless_cap(),
+                "views without a resource past VICTORY_OWNERLESS_VIEWS: the oldest table entries are freed"
+            );
+        }
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1378,6 +1476,22 @@ fn views_write() -> ViewsWrite {
     let all = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let shards = std::array::from_fn(|i| VIEW_SHARDS[i].0.write().unwrap_or_else(|e| e.into_inner()));
     ViewsWrite { _all: all, _shards: shards }
+}
+
+/// (Local, 2026-11-28) For the size line (`crate::residency`), in every
+/// build: the table's entries and those of them free for reuse, the shapes
+/// of placed views ([`SHAPES`] at most), the entries of views without a
+/// resource noted for [`ownerless_cap`], and those it freed since the start.
+#[cfg(windows)]
+pub(crate) fn views_sizes() -> [u64; 5] {
+    let views = views_read();
+    [
+        views.list.len() as u64,
+        views.free.len() as u64,
+        views.shapes.len() as u64,
+        views.ownerless.len() as u64,
+        OWNERLESS_FREED.load(std::sync::atomic::Ordering::Relaxed),
+    ]
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1622,6 +1736,30 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// (Local, 2026-11-28, `VICTORY_TABLE_SHAPES`, `crate::draw` `shapes`) Whether the
+/// record `words` names a constant buffer view whole ([`constant_words`]): by its bits
+/// alone, no look in the table of views. (A constant buffer view that did not fit a
+/// record is a table entry, and says no here.)
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn record_is_constant(words: [u32; 3]) -> bool {
+    words[0] == VIEW_TAG && words[2] >> KIND_SHIFT == CONSTANT
+}
+
+/// (Local, 2026-11-28, `VICTORY_TABLE_SHAPES`) The view the record `words` names, as
+/// [`view`] finds it at a handle that holds them.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn view_of_record(words: [u32; 3]) -> Option<View> {
+    (words[0] == VIEW_TAG).then(|| view_at(words[1], words[2])).flatten()
+}
+
+/// (Local, 2026-11-28, `VICTORY_TABLE_SHAPES`, for tests) The record of the constant
+/// buffer view of `size` bytes at `address`, named whole (`None`: it cannot be).
+#[cfg(test)]
+pub(crate) fn constant_record(address: u64, size: u32) -> Option<[u32; 3]> {
+    let [i, generation] = constant_words(address, size)?;
+    Some([VIEW_TAG, i, generation])
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -1668,6 +1806,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = normal_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1679,8 +1818,70 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = normal_placed(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
+}
+
+/// (Local, 2026-11-28, from foxhound/nv 4eead67, 144aca0 and 64d4931,
+/// without its `VICTORY_PLACED_FOLD`, which swapped clothing there.) A placed
+/// view as the title gives it carries bytes no view reads: the padding of the
+/// resource description (words 1 and 13, which `crate::resource::texture_at`
+/// and `host::same_placed_texture` leave out already), of a shader resource
+/// view's description (word 3: the union that follows starts on 8 bytes),
+/// and the union's words past the member of the view's dimension
+/// (D3D12_BUFFER_SRV, D3D12_TEX2D_UAV and the like; the first ten words are
+/// the PC's view description, words 10 and on the address and the console's
+/// own fields, kept). The title leaves them as its stack held them, so
+/// nearly every view of placed memory was a shape of its own ([`shape_of`]):
+/// the 4,194,304 shapes the records can name ([`SHAPES`]) were full after
+/// half an hour there, and then every placed view was a table entry kept for
+/// the run (34.9 million, 16.7 GB after 70 minutes on Series S; run vt-shapes
+/// saw 131,392 values in word 3 and 36,413 in word 9 of a million shapes).
+/// Those bytes are cleared; an unknown dimension keeps its union.
+/// `VICTORY_PLACED_NORMAL=0`: kept as the title gave them, as before.
+fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")) {
+        return (resource, desc);
+    }
+    resource[1] = 0;
+    resource[13] = 0;
+    // The union's first word, and the words of the dimension's member
+    // (unknown dimensions keep all of them).
+    let (start, used) = if unordered {
+        (2, match desc[1] {
+            1 => 7,
+            2 => 1,
+            3 => 3,
+            4 => 2,
+            5 => 4,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            _ => 8,
+        })
+    } else {
+        desc[3] = 0;
+        (4, match desc[1] {
+            1 => 5,
+            2 => 3,
+            3 => 5,
+            4 => 4,
+            5 => 6,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            9 => 3,
+            10 => 5,
+            11 => 2,
+            _ => 6,
+        })
+    };
+    for w in &mut desc[(start + used).min(10)..10] {
+        *w = 0;
+    }
+    (resource, desc)
 }
 
 /// Device method.
@@ -2065,6 +2266,168 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    /// (Local, 2026-11-28, from foxhound/nv 144aca0) Two placed views alike
+    /// but for the words their kind does not use (the padding after the
+    /// component mapping, the union's unused tail) are one record; a used
+    /// word still tells them apart.
+    #[test]
+    fn placed_views_ignore_unused_view_words() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        // A structured buffer view: words 4-5 first element, 6 count, 7
+        // stride, 8 flags; 3 and 9 are not used.
+        let srv = [0, 1, 0x1688, 0, 16, 0, 64, 16, 0, 0, 0x1000, 0x6, 0, 0, 0, 0];
+        // An unordered buffer view: words 2-3 first element, 4 count, 5
+        // stride, 6-7 counter offset, 8 flags; 9 is not used.
+        let uav = [0, 1, 16, 0, 64, 16, 0, 0, 0, 0, 0x1000, 0x6, 0, 0, 0, 0];
+        for (unordered, create, desc, unused, used) in [
+            (false, create_placed_srv as extern "system" fn(_, _, _, _), srv, [3usize, 9], 6usize),
+            (true, create_placed_uav, uav, [9, 9], 4),
+        ] {
+            create(null, &resource, &desc, handle);
+            let first = slot;
+            // Kept as `normal_placed` makes it.
+            let (r, d) = normal_placed(unordered, resource, desc);
+            assert_eq!(view(handle), Some(View::Placed(unordered, r, d)));
+            let mut noisy = desc;
+            for w in unused {
+                noisy[w] = 0xdead_beef;
+            }
+            create(null, &resource, &noisy, handle);
+            assert_eq!(slot, first, "unused words left out");
+            let mut other = desc;
+            other[used] += 1;
+            create(null, &resource, &other, handle);
+            assert_ne!(slot, first, "a used word counts");
+        }
+        // A 2D texture view uses four words of the union (4-7): 8 and 9 go.
+        let mut tex = [28, 4, 0x1688, 0x77, 0, 1, 0, 0, 0x55, 0x66, 0x2000, 0x6, 0, 0, 0, 0];
+        create_placed_srv(null, &resource, &tex, handle);
+        tex[3] = 0;
+        (tex[8], tex[9]) = (0, 0);
+        assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+    }
+
+    /// (Local, 2026-11-28, from foxhound/nv 4eead67) Placed views of one
+    /// resource description that differ in its padding (words 1 and 13) are
+    /// one record.
+    #[test]
+    fn placed_views_share_resources_across_description_padding() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let view_desc = [0u32; 16];
+        let null = std::ptr::null();
+        let mut resource = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
+        let expected = resource;
+        for (unordered, create) in [
+            (false, create_placed_srv as extern "system" fn(_, _, _, _)),
+            (true, create_placed_uav),
+        ] {
+            create(null, &expected, &view_desc, handle);
+            let first = slot;
+            resource[1] = 0xaaaa_aaaa;
+            resource[13] = 0xbbbb_bbbb;
+            create(null, &resource, &view_desc, handle);
+            assert_eq!(slot, first);
+            assert_eq!(
+                view(handle),
+                Some(View::Placed(unordered, expected, view_desc))
+            );
+            let mut other = resource;
+            other[12] = 4;
+            create(null, &other, &view_desc, handle);
+            assert_ne!(slot, first);
+        }
+    }
+
+    /// (Local, 2026-11-28, from foxhound/nv 89fd936) Entries of views no
+    /// resource releases stay under their cap: the oldest go stale, the
+    /// newest still name their views, entries are reused rather than added,
+    /// and views of resources are never dropped.
+    #[test]
+    fn ownerless_entries_are_capped() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: Vec::new(),
+            shape_index: std::collections::BTreeMap::new(),
+            ownerless: std::collections::VecDeque::new(),
+        };
+        let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
+        let named = |views: &Views, words: [u32; 2], view: &View| {
+            views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)
+        };
+        let words: Vec<[u32; 2]> = (0..10).map(|n| views.entry_kept(placed(n), 4)).collect();
+        assert_eq!(views.index.len(), 4, "four kept");
+        assert!(views.list.len() <= 5, "entries reused, not added: {}", views.list.len());
+        for n in 0..6 {
+            assert!(!named(&views, words[n], &placed(n as u32)), "entry {n} stale");
+        }
+        for n in 6..10 {
+            assert!(named(&views, words[n], &placed(n as u32)), "entry {n} kept");
+        }
+        // The same view written again keeps its words.
+        assert_eq!(views.entry_kept(placed(9), 4), words[9]);
+        // A view of a resource is freed with the resource only.
+        let shader = View::Shader(0x1234, None);
+        let kept = views.entry_kept(shader.clone(), 4);
+        for n in 10..40 {
+            views.entry_kept(placed(n), 4);
+        }
+        assert!(named(&views, kept, &shader));
+        assert!(views.list.len() <= 6);
+        // 0 keeps them all.
+        for n in 40..60 {
+            views.entry_kept(placed(n), 0);
+        }
+        assert_eq!(views.index.len(), 1 + 4 + 20);
+    }
+
+    /// (Local, 2026-11-28, from foxhound/nv 64d4931) Buffer views of one
+    /// ring that differ only in their padding are one shape for each offset;
+    /// the first element and the address stay as given.
+    #[test]
+    fn buffer_views_differing_in_padding_are_one_shape_and_offsets_stay_apart() {
+        if !inline() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        // A raw buffer view of 17 dwords (format 0x27, raw flag), its
+        // resource 0x1_0000 bytes wide; padding as a stack might leave it.
+        let resource = |junk: u32, width: u32| -> [u32; 14] {
+            [1, junk, 0, 0, width, 0, 1, 0x10001, 0, 1, 0, 1, 0, junk ^ 0x5a5a]
+        };
+        let view_desc = |junk: u32, first: u32, address: u64| -> [u32; 16] {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[0x27, 1, 0x1688, junk, first, 0, 17, 0, 1, junk.rotate_left(7)]);
+            (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+            d[12] = 0x16;
+            d
+        };
+        let base = 0xd_7771_0000u64;
+        let kept: [u32; 14] = [1, 0, 0, 0, 0x1_0000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let mut seen = Vec::new();
+        for n in 0..500u32 {
+            // Other padding every time, seven offsets into one ring.
+            create_placed_srv(null, &resource(n.wrapping_mul(0x9e37_79b9), 0x1_0000), &view_desc(n.wrapping_mul(0x85eb_ca6b), n % 7, base), at);
+            let Some(View::Placed(false, r, d)) = view(at) else { panic!("a placed view") };
+            // Padding cleared; the first element and the address kept as given.
+            assert_eq!(u64::from(d[10]) | u64::from(d[11]) << 32, base);
+            assert_eq!((d[4], d[5], d[6], r), (n % 7, 0, 17, kept));
+            assert_eq!((r[1], r[13], d[3], d[9]), (0, 0, 0, 0));
+            seen.push((r, d[..10].to_vec()));
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 7, "one shape for each offset, whatever the padding");
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
@@ -2076,16 +2439,19 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // A resource description and a view no other test uses; words 1 and
+        // 13 are the description's padding, which placed views keep as zero.
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // (As views are kept: their padding cleared, `normal_placed`.)
+        let kept = normal_placed(false, resource, desc).0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == kept,
             _ => false,
         };
         let entries = || views_read().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || views_read().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || views_read().shapes.iter().filter(|s| s.1 == kept).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2093,18 +2459,21 @@ mod tests {
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            let (r, d) = normal_placed(false, resource, desc);
+            assert_eq!(view(at), Some(View::Placed(false, r, d)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        let (r, d) = normal_placed(true, resource, desc);
+        assert_eq!(view(at), Some(View::Placed(true, r, d)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        let (r, d) = normal_placed(false, resource, desc);
+        assert_eq!(view(at), Some(View::Placed(false, r, d)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.

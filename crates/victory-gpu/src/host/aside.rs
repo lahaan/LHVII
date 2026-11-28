@@ -67,7 +67,13 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
             .name("victory-aside".into())
             .spawn(move || {
                 crate::cores::keep_on_fast_cores("victory-aside");
-                jobs.into_iter().for_each(|job| job())
+                // (Local, 2026-11-28, from nv 80c70b7) The submitting thread
+                // waits for its pass at the lists' close (`VICTORY_HELPERS_RAISED`).
+                let mut priority = crate::cores::Priority::new();
+                jobs.into_iter().for_each(|job| {
+                    priority.keep();
+                    job()
+                })
             })
             .ok()
             .map(|_| Mutex::new(send))

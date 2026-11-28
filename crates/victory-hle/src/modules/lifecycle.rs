@@ -9,15 +9,21 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F8;
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
+use crate::modules::gameinput::{MouseMode, mouse_config};
 use crate::{HleModule, hle_export};
 
 /// A suspend routine (`quiesced`) or a constrained-change routine
@@ -238,6 +244,9 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    // A window shown and activated as it was made had its activation before
+    // our procedure was in front of the title's.
+    capture_mouse(hwnd, true);
 }
 
 extern "system" fn window_proc(
@@ -246,6 +255,7 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    mouse_message(hwnd, message, wparam, lparam);
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -270,6 +280,343 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+// The mouse: held in the title's window while the window is in front
+// (`VICTORY_MOUSE_CAPTURE`, F8), its motion taken from raw input for the
+// input poll (`gameinput`, which also reads the switches).
+
+/// Mouse motion (counts) and wheel turn (120 a notch) from raw input since
+/// the input poll last took them ([`take_mouse`]). Raw input, not the
+/// cursor: it goes on at the screen's edges, and it has injected motion
+/// (`SendInput`) too.
+static RAW_X: AtomicI32 = AtomicI32::new(0);
+static RAW_Y: AtomicI32 = AtomicI32::new(0);
+static RAW_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// Raw mouse input has arrived; until it does, motion comes from the cursor.
+static RAW_SEEN: AtomicBool = AtomicBool::new(false);
+/// The window raw mouse input was asked for on (0: none yet).
+static RAW_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the mouse is captured while the title's window is in front. It
+/// begins with a click in the picture and ends when the window leaves the
+/// front or with F8 ([`capture_by_click`]); with
+/// `VICTORY_MOUSE_CAPTURE_AT=start` it is on from the start, as
+/// `VICTORY_MOUSE_CAPTURE` says, and F8 turns it over.
+static CAPTURE: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(mouse_config().capture_at_start() && !capture_by_click()));
+
+/// (Local, 2026-11-28.) The capture begins with a click in the picture, not
+/// whenever the window comes to the front (`VICTORY_MOUSE_CAPTURE_AT=start`:
+/// then, as it was for some hours). Captured at every activation, a click on
+/// the title bar brought the window forward, the cursor was shut into the
+/// client area at once, and the window could not be dragged or closed by its
+/// frame without F8 first.
+fn capture_by_click() -> bool {
+    static BY_CLICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BY_CLICK.get_or_init(|| std::env::var_os("VICTORY_MOUSE_CAPTURE_AT").is_none_or(|v| v != "start"))
+}
+
+/// A capture: the window (0: none), its client area's centre, the cursor's
+/// last place (for motion from the cursor), an absolute pointer's last place
+/// (raw input) and how far the cursor's display count was lowered.
+#[derive(Default)]
+struct MouseCapture {
+    window: usize,
+    center: (i32, i32),
+    reference: Option<(i32, i32)>,
+    absolute: Option<(i32, i32)>,
+    hidden: i32,
+}
+
+static MOUSE_CAPTURE: LazyLock<Mutex<MouseCapture>> = LazyLock::new(Mutex::default);
+
+fn mouse_capture() -> MutexGuard<'static, MouseCapture> {
+    MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the mouse needs of a title window's messages: focus, place and
+/// size for the capture, `WM_INPUT` for motion, F8 to switch.
+fn mouse_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
+    // A key's first press, not its repeats (bit 30: it was down already).
+    let pressed = |key: u16| wparam == usize::from(key) && lparam & (1 << 30) == 0;
+    match message {
+        wm::WM_INPUT => raw_mouse_input(lparam),
+        wm::WM_KEYDOWN if pressed(VK_F8) => toggle_capture(hwnd),
+        // A click in the picture (these come for the client area only; one on
+        // the frame is a WM_NC... message) takes the mouse.
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN => click_captures(hwnd),
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => let_go(hwnd),
+        wm::WM_ACTIVATE if wparam & 0xFFFF == wm::WA_INACTIVE as usize => let_go(hwnd),
+        wm::WM_ACTIVATE | wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
+        _ => {}
+    }
+}
+
+/// A click in the picture begins the capture where a click is what begins it
+/// ([`capture_by_click`]) and the mouse is to be captured at all
+/// (`VICTORY_MOUSE_CAPTURE`, `VICTORY_MOUSE`). The click itself is not the
+/// title's: the input poll leaves out a button held as the capture begins.
+fn click_captures(hwnd: HWND) {
+    if !capture_by_click() || !mouse_config().capture_at_start() || CAPTURE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: a plain query.
+    capture_mouse(unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) }, true);
+}
+
+/// The window leaves the front: the mouse is let go, and where a click
+/// begins the capture it takes a new click to have it again (coming back by
+/// a click on the frame must leave the cursor free).
+fn let_go(hwnd: HWND) {
+    capture_mouse(hwnd, false);
+    if capture_by_click() && mouse_capture().window == 0 {
+        CAPTURE.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Holds the cursor in `hwnd`'s client area and hides it while `active`,
+/// the window is in front and not minimised and the capture is on; lets it
+/// go otherwise. On the window's thread, whose the cursor's display count
+/// is. Raw mouse input is asked for on the window that captures.
+fn capture_mouse(hwnd: HWND, active: bool) {
+    let mut state = mouse_capture();
+    // SAFETY: plain queries.
+    let active = active
+        && CAPTURE.load(Ordering::Relaxed)
+        && unsafe {
+            wm::GetParent(hwnd).is_null()
+                && wm::GetForegroundWindow() == hwnd
+                && wm::IsIconic(hwnd) == 0
+        };
+    if !active {
+        if state.window == hwnd as usize {
+            release(&mut state);
+        }
+        return;
+    }
+    if state.window != 0 && state.window != hwnd as usize {
+        return;
+    }
+    let Some(area) = client_area(hwnd) else {
+        return;
+    };
+    // SAFETY: a rectangle of ours.
+    if unsafe { wm::ClipCursor(&area) } == 0 {
+        return;
+    }
+    if state.window == 0 {
+        // SAFETY: plain calls; `release` raises the count again.
+        unsafe {
+            state.hidden = 1 + (wm::ShowCursor(0) + 1).max(0);
+            for _ in 1..state.hidden {
+                wm::ShowCursor(0);
+            }
+        }
+        register_raw_mouse(hwnd);
+        tracing::info!(
+            left = area.left,
+            top = area.top,
+            right = area.right,
+            bottom = area.bottom,
+            "mouse captured (F8 frees it)"
+        );
+    }
+    let center = ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+    if state.center != center {
+        state.reference = None;
+    }
+    state.window = hwnd as usize;
+    state.center = center;
+}
+
+/// Frees the cursor and shows it again (on the capturing window's thread).
+fn release(state: &mut MouseCapture) {
+    // SAFETY: plain calls; the display count goes back to where it was.
+    unsafe {
+        wm::ClipCursor(std::ptr::null());
+        for _ in 0..state.hidden {
+            wm::ShowCursor(1);
+        }
+    }
+    *state = MouseCapture::default();
+    tracing::info!("mouse released");
+}
+
+/// F8 captures the mouse or frees it, so that the pointer can leave the
+/// window without the window losing focus.
+fn toggle_capture(hwnd: HWND) {
+    if mouse_config().mode == MouseMode::Off {
+        return;
+    }
+    let on = !CAPTURE.fetch_xor(true, Ordering::Relaxed);
+    tracing::info!(on, "mouse capture switched (F8)");
+    if on {
+        // SAFETY: a plain query.
+        capture_mouse(unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) }, true);
+    } else {
+        let mut state = mouse_capture();
+        if state.window != 0 {
+            release(&mut state);
+        }
+    }
+}
+
+/// `hwnd`'s client area on the screen, `None` while it has none.
+fn client_area(hwnd: HWND) -> Option<RECT> {
+    let mut info = wm::WINDOWINFO {
+        cbSize: size_of::<wm::WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is sized as the call wants.
+    let known = unsafe { wm::GetWindowInfo(hwnd, &mut info) } != 0;
+    let area = info.rcClient;
+    (known && area.right > area.left && area.bottom > area.top).then_some(area)
+}
+
+/// Asks for the mouse's raw input on `hwnd`. Without `RIDEV_INPUTSINK` it
+/// comes only while the window is in front.
+fn register_raw_mouse(hwnd: HWND) {
+    if RAW_TARGET.swap(hwnd as usize, Ordering::Relaxed) == hwnd as usize {
+        return;
+    }
+    // Generic desktop page, mouse.
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: 0,
+        hwndTarget: hwnd,
+    };
+    // SAFETY: one device, sized as the call wants.
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    if unsafe { RegisterRawInputDevices(&device, 1, size) } != 0 {
+        tracing::info!(window = hwnd as usize, "raw mouse input asked for");
+    } else {
+        RAW_TARGET.store(0, Ordering::Relaxed);
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "no raw mouse input; motion comes from the cursor");
+    }
+}
+
+/// One `WM_INPUT`: the mouse's motion and wheel turn, for the next poll.
+fn raw_mouse_input(lparam: LPARAM) {
+    let mut input = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let header = size_of::<RAWINPUTHEADER>() as u32;
+    // SAFETY: room for `size` bytes; the handle is the message's.
+    let read = unsafe {
+        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, (&raw mut input).cast(), &mut size, header)
+    };
+    if read == u32::MAX || read == 0 || input.header.dwType != RIM_TYPEMOUSE {
+        return;
+    }
+    // SAFETY: a mouse's input, as its header says.
+    let (mouse, buttons) = unsafe { (input.data.mouse, input.data.mouse.Anonymous.Anonymous) };
+    let (dx, dy) = if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+        (mouse.lLastX, mouse.lLastY)
+    } else {
+        let screen = screen_size(mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0);
+        let place = (mouse.lLastX, mouse.lLastY);
+        absolute_motion(&mut mouse_capture().absolute, place, screen)
+    };
+    RAW_X.fetch_add(dx, Ordering::Relaxed);
+    RAW_Y.fetch_add(dy, Ordering::Relaxed);
+    if u32::from(buttons.usButtonFlags) & wm::RI_MOUSE_WHEEL != 0 {
+        // The turn is signed.
+        let turn = i32::from(buttons.usButtonData as i16);
+        RAW_WHEEL.fetch_add(turn, Ordering::Relaxed);
+    }
+    if !RAW_SEEN.swap(true, Ordering::Relaxed) {
+        tracing::info!(dx, dy, "raw mouse input arrives (WM_INPUT)");
+    }
+}
+
+/// The screen an absolute pointer's place spans, in pixels.
+fn screen_size(virtual_desktop: bool) -> (i32, i32) {
+    let (width, height) = if virtual_desktop {
+        (wm::SM_CXVIRTUALSCREEN, wm::SM_CYVIRTUALSCREEN)
+    } else {
+        (wm::SM_CXSCREEN, wm::SM_CYSCREEN)
+    };
+    // SAFETY: plain queries.
+    unsafe { (wm::GetSystemMetrics(width), wm::GetSystemMetrics(height)) }
+}
+
+/// An absolute pointer's motion (a tablet, a remote desktop): it reports
+/// its place, 0 to 65535 across `screen` (pixels); the motion is its change
+/// of place in pixels since its last report, none at its first.
+fn absolute_motion(
+    last: &mut Option<(i32, i32)>,
+    (x, y): (i32, i32),
+    screen: (i32, i32),
+) -> (i32, i32) {
+    let pixel = |v: i32, size: i32| (i64::from(v) * i64::from(size) / 65536) as i32;
+    let place = (pixel(x, screen.0), pixel(y, screen.1));
+    let motion = last.map_or((0, 0), |(lx, ly)| (place.0 - lx, place.1 - ly));
+    *last = Some(place);
+    motion
+}
+
+/// One poll's mouse, for `gameinput`.
+pub(crate) struct MouseMotion {
+    /// Motion in counts, y downwards.
+    pub(crate) dx: i64,
+    pub(crate) dy: i64,
+    /// Wheel turn, 120 a notch, up positive.
+    pub(crate) wheel: i32,
+}
+
+/// The mouse since the input poll last asked, while a window of the title
+/// has it captured and is in front; `None` otherwise (and what came
+/// meanwhile is dropped).
+pub(crate) fn take_mouse() -> Option<MouseMotion> {
+    let (x, y) = (RAW_X.swap(0, Ordering::Relaxed), RAW_Y.swap(0, Ordering::Relaxed));
+    let wheel = RAW_WHEEL.swap(0, Ordering::Relaxed);
+    let mut state = mouse_capture();
+    // SAFETY: a plain query.
+    let front = unsafe { wm::GetForegroundWindow() } as usize;
+    if !CAPTURE.load(Ordering::Relaxed) || state.window == 0 || front != state.window {
+        return None;
+    }
+    let (dx, dy) = if RAW_SEEN.load(Ordering::Relaxed) {
+        (i64::from(x), i64::from(y))
+    } else {
+        cursor_motion(&mut state)
+    };
+    Some(MouseMotion { dx, dy, wheel })
+}
+
+/// Motion from the cursor's place, until raw input arrives: it stops at the
+/// client area's edges, unless `VICTORY_MOUSE_WARP=1` puts the cursor back
+/// in the middle after each sample.
+fn cursor_motion(state: &mut MouseCapture) -> (i64, i64) {
+    static WARP: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1"));
+    let mut point = POINT::default();
+    // SAFETY: plain queries and a cursor move.
+    unsafe {
+        if wm::GetCursorPos(&mut point) == 0 {
+            state.reference = None;
+            return (0, 0);
+        }
+        let (x, y) = state.center;
+        let warped = (*WARP && wm::SetCursorPos(x, y) != 0).then_some(state.center);
+        mouse_motion(&mut state.reference, (point.x, point.y), warped)
+    }
+}
+
+/// The cursor's motion from `reference` to `point`; the next reference is
+/// where the cursor was put back to (`warped`), or else `point`.
+fn mouse_motion(
+    reference: &mut Option<(i32, i32)>,
+    point: (i32, i32),
+    warped: Option<(i32, i32)>,
+) -> (i64, i64) {
+    let delta = reference.map_or((0, 0), |(x, y)| {
+        (i64::from(point.0) - i64::from(x), i64::from(point.1) - i64::from(y))
+    });
+    *reference = Some(warped.unwrap_or(point));
+    delta
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -405,6 +752,73 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_reference_handles_focus_reset_and_warp() {
+        // No window of ours has the mouse: nothing is read.
+        assert!(take_mouse().is_none());
+        let mut reference = None;
+        assert_eq!(mouse_motion(&mut reference, (480, 390), None), (0, 0));
+        assert_eq!(mouse_motion(&mut reference, (500, 400), None), (20, 10));
+        // Refocus never reports motion from another application.
+        reference = None;
+        assert_eq!(mouse_motion(&mut reference, (500, 400), Some((960, 540))), (0, 0));
+        assert_eq!(mouse_motion(&mut reference, (970, 535), Some((960, 540))), (10, -5));
+        assert_eq!(mouse_motion(&mut reference, (960, 540), None), (0, 0));
+        // A failed or unasked warp keeps the sample.
+        assert_eq!(reference, Some((960, 540)));
+    }
+
+    #[test]
+    fn absolute_pointers_move_by_their_change_of_place() {
+        // 32 units a pixel across, 64 down.
+        let screen = (2048, 1024);
+        let mut last = None;
+        assert_eq!(absolute_motion(&mut last, (32768, 32768), screen), (0, 0));
+        assert_eq!(absolute_motion(&mut last, (33088, 32128), screen), (10, -10));
+        // Moves smaller than a pixel add up.
+        assert_eq!(absolute_motion(&mut last, (33104, 32128), screen), (0, 0));
+        assert_eq!(absolute_motion(&mut last, (33120, 32128), screen), (1, 0));
+    }
+
+    #[test]
+    fn f8_switches_the_mouse_capture() {
+        if mouse_config().mode == MouseMode::Off {
+            return;
+        }
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("f8"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let before = CAPTURE.load(Ordering::Relaxed);
+        // SAFETY: our window, owned by this thread, so each message is
+        // handled before SendMessageW returns.
+        unsafe {
+            let key = |lparam: LPARAM| {
+                wm::SendMessageW(hwnd, wm::WM_KEYDOWN, usize::from(VK_F8), lparam);
+                CAPTURE.load(Ordering::Relaxed)
+            };
+            assert_eq!(key(1), !before);
+            // A repeat of the held key switches nothing.
+            assert_eq!(key(1 | (1 << 30)), !before);
+            assert_eq!(key(1), before);
+            wm::DestroyWindow(hwnd);
+        }
+        // The window is not in front: it never had the mouse.
+        assert!(take_mouse().is_none());
+    }
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 

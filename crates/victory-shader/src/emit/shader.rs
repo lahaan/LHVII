@@ -39,6 +39,49 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+// (Local port (2026-11-28) of Kelvaroq 0041, VICTORY_MESH_LAUNCH: the payload translated mesh
+// shaders declare. Every block of this port in this crate and in `victory-gpu`'s `shader_cache.rs`
+// ends at the line below that says so: `victory-gpu`'s `build.rs` keys translations made without
+// the switch on the sources without these blocks, so they keep their shader cache entries.)
+
+/// The bytes of payload a translated mesh shader declares, and never reads, when
+/// [`mesh_payload`] is on: the host may then put an amplification shader of its own in front of
+/// it (`victory-gpu`'s `launch`: an indirect mesh record read and launched by the card), whose
+/// payload must have the size the mesh shader declares (the runtime refuses the pipeline
+/// otherwise). Kelvaroq's note: a mesh shader that declares a payload is still taken without an
+/// amplification shader (RTX 5080; on this tree's card see
+/// `emit::tests::a_payload_mesh_shader_draws_with_and_without_the_launch_stage`).
+pub const MESH_PAYLOAD_BYTES: u32 = 4;
+/// The register space the host's amplification shader binds in (`b0`, `t0`, `u0`): no
+/// translated shader binds there.
+pub const LAUNCH_SPACE: u32 = 9;
+
+/// Whether mesh shaders are translated with [`MESH_PAYLOAD_BYTES`] of payload
+/// ([`set_mesh_payload`]). Off: no payload, the translation as before the port.
+static MESH_PAYLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`mesh_payload`].
+    pub(crate) static MESH_PAYLOAD_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host's say (`victory-gpu`'s `launch::payload`, `VICTORY_MESH_LAUNCH=1` or named by
+/// `VICTORY_AB`), given before anything is translated: part of the translation, and the host's
+/// shader cache keys on it while it is on.
+pub fn set_mesh_payload(on: bool) {
+    MESH_PAYLOAD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_mesh_payload`].
+pub fn mesh_payload() -> bool {
+    #[cfg(test)]
+    if let Some(on) = MESH_PAYLOAD_HERE.get() {
+        return on;
+    }
+    MESH_PAYLOAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+// (End of the local port of VICTORY_MESH_LAUNCH.)
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -102,6 +145,10 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    // (Local back-port (2026-11-28) of VICTORY_EARLY_DEPTH (nv 41b4a05): its flag.)
+    /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
+    // (End of the local back-port of VICTORY_EARLY_DEPTH.)
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -867,6 +914,13 @@ impl Shader {
                         0,
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
+                    // (Local port (2026-11-28) of Kelvaroq 0041, VICTORY_MESH_LAUNCH: the payload's
+                    // bytes in the mesh state, for the host's amplification stage.)
+                    let mut state = state;
+                    if mesh_payload() {
+                        state[3] = Some(i32c(&mut self, MESH_PAYLOAD_BYTES));
+                    }
+                    // (End of the local port of VICTORY_MESH_LAUNCH.)
                     let mut node = vec![Some(t)];
                     node.extend(state);
                     props.push(self.m.md_node(node));

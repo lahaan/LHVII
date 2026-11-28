@@ -46,8 +46,53 @@ param(
     # records, the unwatched memory compared before it is copied, VICTORY_LAND_ECHO): the settings of 2026-11-26 with
     # the same binary. For telling whether a fault is one of those changes'.
     [switch]$Plain,
+    # The game's window made borderless and the size of its monitor once it is there (tools\fullscreen.ps1): what
+    # the AMD driver's frame generation (AFMF) wants; a framed window is not full screen to it. The process to add in
+    # the driver's software is victory.exe (cool_fox-main\target\lean), not the title's exe.
+    [switch]$Fullscreen,
+    # Leaves out the choices saved by settings.ps1 (victory-settings.json): tools\trial.ps1 passes it, so a
+    # measurement never takes them.
+    [switch]$NoSaved,
     [hashtable]$More = @{}
 )
+# The choices saved by settings.ps1 (Settings.cmd): victory-settings.json next to this file ($env:LEONIDA_SETTINGS_FILE
+# names another one). Its console, rayTracing, windowMax, build, pinSubmit and plain count as if given here, unless the
+# command line gives that parameter itself; its switches (VICTORY_ name = value, '' takes one away) go over the
+# defaults below, and -More goes over them.
+$savedSwitches = [ordered]@{}
+if (-not $NoSaved) {
+    $savedFile = if ($env:LEONIDA_SETTINGS_FILE) { $env:LEONIDA_SETTINGS_FILE } else { Join-Path $PSScriptRoot 'victory-settings.json' }
+    if (Test-Path $savedFile) {
+        $saved = $null
+        try { $saved = Get-Content -Raw $savedFile | ConvertFrom-Json } catch { Write-Host "Saved choices not read ($savedFile): $("$_".Trim())" -ForegroundColor Yellow }
+        if ($saved) {
+            $taken = @(); $kept = @()
+            # parameter = its name in the file, and its value when not given (a choice at it is not named in the line)
+            $choices = [ordered]@{ Console = 'console', 'series-s'; WindowMax = 'windowMax', ''; Build = 'build', 'lean'
+                                   RayTracing = 'rayTracing', $false; PinSubmit = 'pinSubmit', $false; Plain = 'plain', $false
+                                   Fullscreen = 'fullscreen', $false }
+            foreach ($p in $choices.Keys) {
+                $v = $saved.($choices[$p][0])
+                if ($null -eq $v) { continue }
+                if ($PSBoundParameters.ContainsKey($p)) { $kept += "-$p"; continue }
+                try {
+                    # (the parameters' ValidateSet still holds: a name it does not know is not taken)
+                    if ($choices[$p][1] -is [bool]) { Set-Variable $p ([switch][bool]$v); if ($v) { $taken += "-$p" } }
+                    else { Set-Variable $p "$v"; if ("$v" -ne $choices[$p][1]) { $taken += "-$p $v" } }
+                } catch { Write-Host "Saved choice $($choices[$p][0])='$v' not taken: $($_.Exception.Message)" -ForegroundColor Yellow }
+            }
+            if ($saved.switches) {
+                foreach ($s in $saved.switches.PSObject.Properties) {
+                    if ($s.Name -cmatch '^VICTORY_[A-Z0-9_]+$') { $savedSwitches[$s.Name] = "$($s.Value)"; $taken += "$($s.Name)='$($s.Value)'" }
+                    else { Write-Host "Saved switch $($s.Name) left out: not a VICTORY_ name." -ForegroundColor Yellow }
+                }
+            }
+            $line = if ($taken) { $taken -join ' ' } else { 'none differ from the defaults' }
+            if ($kept) { $line += " (the command line's $($kept -join ', ') kept)" }
+            Write-Host "saved choices ($savedFile): $line"
+        }
+    }
+}
 $victory = if ($Build -eq 'upstream') { Join-Path $PSScriptRoot 'upstream-av\target\diag\victory.exe' }
            else { Join-Path $PSScriptRoot "cool_fox-main\target\$Build\victory.exe" }
 $gameDir = Join-Path $PSScriptRoot 'victory'
@@ -113,6 +158,39 @@ $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_PORT_JOURNAL = '1'; $setting
 # VICTORY_PORT_DESCRIPTORS=1, VICTORY_OUTPUT=2560x1440 on Series S (the title stops at its start); VICTORY_PORT_GUARD=1
 # gave 2 % in one run's flips and is still not reviewed together with soft views.
 if ($Console -eq 'series-s') { $settings.VICTORY_UPSCALER = '6' }
+# Added 2026-11-28 (fourth round; ports from trustno1-coder/VIctory-NVIDIA and Op-lite, each measured on this PC by
+# flipping it every 8 s inside one run; -Plain turns them off):
+# - VICTORY_TABLE_NAMED_ONLY=1: a draw's descriptor table gets only the slots its shaders can read (31-46 % of the
+#   slots a frame are no longer made; its check mode, =verify, found no slot read that was not made). Heavy scenes
+#   about 5 % faster. For the first minutes of a run a background thread works out what each program reads.
+# - VICTORY_WC_NO_BACK=1 with VICTORY_WC_NO_BACK_MIN_KB=1024: what shaders write into card copies of write-combined
+#   title memory of 1 MB and more is not fetched back (the title's processor does not read such memory). Frames
+#   3-4 % shorter, "copying back" 8 MB -> 0.6 MB a frame in the newer save; the picture's brightness did not change
+#   between the on and off phases. If a scene ever goes dark or flickers: -More @{VICTORY_WC_NO_BACK='0'}.
+# - VICTORY_TEXTURE_HASH_8=0: textures in guarded view memory are hashed whole every 64th frame, not every 8th
+#   (30-45 MB a frame on the submitting thread; no change the guard had not seen in any run). Frames 2.5-4 % shorter.
+# - VICTORY_BACK_POOL=1 (a switch of 2026-11-27, off until now): the read-back buffers of textures copied back are kept
+#   and used again, not made by each list and destroyed at its reset (in a profile of the newer save: 110 ms of every
+#   second in the driver making them and 70 ms making and freeing their allocations). Frames 2.6 % shorter in every
+#   stretch of a run (22 cycles).
+# In the binary and on without a setting: the placed-view table kept small (it filled in half an hour and then grew
+# without end: VICTORY_PLACED_NORMAL, VICTORY_OWNERLESS_VIEWS), page numbers given again (VICTORY_PAGE_REUSE), raw
+# views kept inside their buffers (VICTORY_RAW_VIEW_CLAMP), new host lists left open (VICTORY_FRESH_OPEN), helper
+# threads woken one per job (VICTORY_WIDE_WAKE), exact texture refreshes without waiting (VICTORY_EXACT_NO_WAIT),
+# pipelines with static samplers kept out of the pipeline library; and the mouse (VICTORY_MOUSE=stick: it is the
+# pad's right stick, buttons on the triggers, F8 frees the cursor; VICTORY_MOUSE_SENS, VICTORY_MOUSE_INVERT_Y).
+$settings.VICTORY_TABLE_NAMED_ONLY = '1'; $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_NO_BACK_MIN_KB = '1024'
+$settings.VICTORY_TEXTURE_HASH_8 = '0'; $settings.VICTORY_BACK_POOL = '1'
+# - VICTORY_ACTIVATE_RAYS=1 (2026-11-28 evening; VIctory-NVIDIA runs it by default since its 64d4931): the pass that
+#   refreshes the light probes runs although the title's ray tracing is off. Left out, the probes kept stale values:
+#   at night palms and trees were magenta and the far shore had a violet band (pictures of the same view with and
+#   without, tools\shots\violet-a/b/c-260.png). No change of frame rate. With it the binary also drops the probes'
+#   violet leftovers before they light anything (VICTORY_AMBIENT_VIOLET=0: keeps them).
+$settings.VICTORY_ACTIVATE_RAYS = '1'
+# The code of the mesh launch's stage (VICTORY_MESH_LAUNCH=1, off: 3.5 % in the newer save, nothing on the old route)
+# is a file outside the checkout, as the repository takes no compiled bytes: named here when it is there.
+$launchCode = Join-Path $PSScriptRoot 'tools\launch.dxil'
+if (Test-Path $launchCode) { $settings.VICTORY_MESH_LAUNCH_CODE = $launchCode }
 if ($Fast -and -not $Safe) {
     $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
@@ -123,9 +201,16 @@ if ($Plain) {
     $settings.Remove('VICTORY_UPSCALER'); $settings.VICTORY_AMBIENT_HOLD = '0'; $settings.VICTORY_UAV_CLEAR = '0'; $settings.VICTORY_PIPELINE_SCRATCH = '0'
     foreach ($k in 'EVICT', 'ORPHAN_WATCH', 'REQUEUE_SWEEP', 'ADMIT_RESIDENT', 'REMAP_RESCAN', 'DUE_TURNS') { $settings["VICTORY_$k"] = '0' }
     foreach ($k in 'KEEP_QUICK', 'TWIN_LOOK', 'COPY_BATCH', 'VIEWS_SHARDED', 'BACK_NO_WAIT', 'FOUND_LOOSE') { $settings["VICTORY_$k"] = '0' }
+    # (the fourth round's)
+    foreach ($k in 'TABLE_NAMED_ONLY', 'WC_NO_BACK', 'WC_NO_BACK_MIN_KB', 'TEXTURE_HASH_8', 'BACK_POOL', 'ACTIVATE_RAYS') { $settings.Remove("VICTORY_$k") }
+    $settings.VICTORY_AMBIENT_VIOLET = '0'
+    foreach ($k in 'PLACED_NORMAL', 'OWNERLESS_VIEWS', 'PAGE_REUSE', 'RAW_VIEW_CLAMP', 'FRESH_OPEN', 'EXACT_NO_WAIT') { $settings["VICTORY_$k"] = '0' }
+    $settings.VICTORY_WIDE_WAKE = 'all'; $settings.VICTORY_LIBRARY_STATIC_SAMPLERS = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($WindowMax) { $settings.VICTORY_WINDOW_MAX = $WindowMax }
+# The saved switches (read at the top): after the defaults (a saved VICTORY_UPSCALER goes over the Series S line's), before -More.
+foreach ($k in $savedSwitches.Keys) { if ($savedSwitches[$k] -eq '') { $settings.Remove($k) } else { $settings[$k] = $savedSwitches[$k] } }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 # Other VICTORY_ settings left over in this window go; cache and data folders stay if set.
@@ -138,7 +223,9 @@ $env:VICTORY_GAME_DIR = $gameDir
 # the container SARC0015; "Player" is a 2 KB file rewritten at every start.)
 # (Since 2026-11-27 evening also victory_gpu::residency: every 30 s one line with what is on the card and in memory
 # and what was let go or evicted, in every build: what a long session's log needs to show what grows.)
-if (-not $env:VICTORY_LOG -and -not $env:RUST_LOG) { $env:VICTORY_LOG = 'victory_gpu::copystat=info,victory_gpu::residency=info,victory_hle::modules::xgamesave=info,warn' }
+if (-not $env:VICTORY_LOG -and -not $env:RUST_LOG) { $env:VICTORY_LOG = 'victory_gpu::copystat=info,victory_gpu::host=info,victory_gpu::residency=info,victory_hle::modules::xgamesave=info,warn' }
+# (Since 2026-11-28 afternoon also victory_gpu::host: the frame rate line, so that a play session's log says how fast
+# it ran and when it slowed; tools\fps.ps1 <log> reads it. Some 35 MB of log an hour.)
 $env:NO_COLOR = '1'
 
 # The world takes 25-35 GB for the title alone. With less commit (RAM + page file) than that
@@ -161,6 +248,9 @@ if ($PinSubmit) {
     $pinner = Join-Path $PSScriptRoot 'tools\pin.exe'
     Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command',
         "`$t0 = Get-Date; do { Start-Sleep 2; `$p = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1 } until (`$p -or ((Get-Date) - `$t0).TotalSeconds -gt 120); if (`$p) { & '$pinner' `$p.Id c000 victory-submit }"
+}
+if ($Fullscreen) {
+    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'tools\fullscreen.ps1')
 }
 Push-Location $PSScriptRoot
 try { cmd /c "`"$victory`" run `"$exe`" --console $Console --execute 2>&1" | Tee-Object -FilePath $log } finally { Pop-Location }

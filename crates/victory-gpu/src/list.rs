@@ -180,14 +180,18 @@ pub(crate) fn tables_done(lists: &[This]) {
     }
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU. Counted as a
+/// title call on it (local, 2026-11-28: `HostList::leave_open` tells by the
+/// count that nothing came between).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let host = unsafe { (*this.cast::<List>()).host.as_ref() }?;
+    host.title_call();
+    Some(host)
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -399,7 +403,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
+/// and leaves each list a new host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
@@ -434,14 +438,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
+        // reset, which finds it so (or wants it closed). (Local, 2026-11-28,
+        // from foxhound a7b8667.)
+        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        // (Submitted again without a reset: it runs closed, empty.)
+        host.close_if_left_open();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -491,8 +498,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
-/// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// submission names it) and leaves each list a new host list for its next
+/// reset (left open for it, `HostList::leave_open`): what was taken, and
+/// which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
@@ -509,8 +517,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
+        // reset, which finds it so (or wants it closed). (Local, 2026-11-28,
+        // from foxhound a7b8667.)
+        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -518,6 +527,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
+            // (Submitted again without a reset: it runs closed, empty.)
+            host.close_if_left_open();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
@@ -932,6 +943,148 @@ fn unlike(dst: This, src: This) -> bool {
 #[cfg(windows)]
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// (Local, 2026-11-28, Kelvaroq 0060 `same_texels`.) Whether a region copy within one host
+/// texture covers the same texels on both sides, so that leaving it out changes nothing: the same
+/// subresource, and the box's corner (no box: the whole subresource, from 0, 0, 0) where it lands.
+/// Before, the subresource alone decided, and a copy to another place of it was left out too.
+#[cfg(windows)]
+fn same_texels(src_sub: u32, dst_sub: u32, src_box: Option<&[u32; 6]>, dst: [u32; 3]) -> bool {
+    let origin = src_box.map_or([0; 3], |b| [b[0], b[1], b[2]]);
+    src_sub == dst_sub && origin == dst
+}
+
+/// Region copies within one subresource to another place of it, since the start: made through a
+/// texture of their own ([`within_subresource`]), and left out (no box, or a texture the host
+/// copies only whole: depth, several samples; or the scratch texture refused).
+#[cfg(windows)]
+static SELF_MOVES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts a copy within one subresource ([`SELF_MOVES`]) and says the first of each kind, then
+/// every time their number reaches a power of two.
+#[cfg(windows)]
+fn self_move(moved: bool, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32, at: [u32; 3], region: Option<[u32; 6]>) {
+    let n = SELF_MOVES[usize::from(!moved)].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        // SAFETY: a live texture.
+        let d = unsafe { texture.GetDesc() };
+        tracing::info!(
+            copies = n,
+            moved,
+            sub,
+            at = ?at,
+            region = ?region,
+            texture = format_args!("{}x{}x{} f{} mips {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels),
+            "a region copy to another place of the same subresource: {} (until now such copies were left out)",
+            if moved { "made through a texture of its own" } else { "left out (no box, or a texture copied only whole)" }
+        );
+    }
+}
+
+/// (Local, 2026-11-28, after Kelvaroq 0060.) A copy of `region` of subresource `sub` of host
+/// `texture` to `at` of the same subresource; `states` moves the texture to the copy source or
+/// destination state (the title's resources: one, or two over one memory, whose states the list
+/// keeps as the texture's). D3D12 copies no subresource onto itself (one subresource is not in the
+/// copy source and the copy destination state at once), so the region is copied into a scratch
+/// texture of its own (the list keeps it until it is reset), then from there to `at`. False, with
+/// nothing recorded, for a copy without a box (a whole subresource does not fit at another place
+/// of itself) and for a texture copied only whole by the host (depth and stencil, several
+/// samples): left out as before.
+#[cfg(windows)]
+fn within_subresource(
+    list: &crate::host::HostList,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    states: &mut dyn FnMut(u32),
+    sub: u32,
+    at: [u32; 3],
+    region: Option<[u32; 6]>,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let (Some(host), Some([left, top, front, right, bottom, back])) = (crate::host::host(), region) else {
+        return false;
+    };
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    if desc.SampleDesc.Count > 1 || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0 {
+        return false;
+    }
+    let mip = sub % u32::from(desc.MipLevels.max(1));
+    let three = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let one = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    let extent = [
+        ((desc.Width >> mip) as u32).max(1),
+        (desc.Height >> mip).max(1),
+        if three { (u32::from(desc.DepthOrArraySize) >> mip).max(1) } else { 1 },
+    ];
+    // The region inside the subresource, cut to what fits where it lands.
+    let start = [left, top, front];
+    let end = [right, bottom, back];
+    let size: [u32; 3] = std::array::from_fn(|i| end[i].min(extent[i]).saturating_sub(start[i]).min(extent[i].saturating_sub(at[i])));
+    if size.contains(&0) {
+        return true; // nothing to copy
+    }
+    // Block-compressed textures are made in whole blocks.
+    let bc = matches!(desc.Format.0, 70..=84 | 94..=99);
+    let whole = |n: u32| if bc { n.next_multiple_of(4) } else { n };
+    let scratch_desc = D3D12_RESOURCE_DESC {
+        Dimension: desc.Dimension,
+        Alignment: 0,
+        Width: u64::from(whole(size[0])),
+        Height: if one { 1 } else { whole(size[1]) },
+        DepthOrArraySize: size[2] as u16,
+        MipLevels: 1,
+        Format: desc.Format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut scratch: Option<ID3D12Resource> = None;
+    // SAFETY: a plain texture's description.
+    let made = unsafe {
+        host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &scratch_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut scratch)
+    };
+    let Some(scratch) = made.ok().and(scratch) else {
+        return false;
+    };
+    crate::host::name(&scratch, || "copy within one subresource".to_owned());
+    let location = |resource: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+    };
+    let (there, here) = (location(texture, sub), location(&scratch, 0));
+    let out = D3D12_BOX {
+        left,
+        top,
+        front,
+        right: left + size[0],
+        bottom: top + size[1],
+        back: front + size[2],
+    };
+    let back_in = D3D12_BOX { left: 0, top: 0, front: 0, right: size[0], bottom: size[1], back: size[2] };
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("copy within sub {sub}: {out:?} to {at:?} through a texture of its own"));
+    states(COPY_SOURCE);
+    // SAFETY: an open list; the texture in the copy source state, the scratch texture in the copy
+    // destination state; both boxes inside their subresources.
+    unsafe { list.list.CopyTextureRegion(&here, 0, 0, 0, &there, Some(&out)) };
+    // SAFETY: as above.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &scratch,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )])
+    };
+    states(COPY_DEST);
+    // SAFETY: as above, the other way.
+    unsafe { list.list.CopyTextureRegion(&there, at[0], at[1], at[2], &here, Some(&back_in)) };
+    list.keep(&scratch);
+    true
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
@@ -1172,7 +1325,20 @@ extern "system" fn copy_texture_region(
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
         if same {
-            SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (Local, 2026-11-28, after Kelvaroq 0060 `same_texels`.) Left out only where it
+            // changes nothing: the region lands where it lies. Another place of the same
+            // subresource (one texture copied within itself, or two over one memory) was left out
+            // as well, and lost; it goes through a texture of its own now ([`within_subresource`]).
+            // SAFETY: the title's box, or null.
+            let region = unsafe { source_box.as_ref() }.copied();
+            let sub = dst.footprint.offset as u32;
+            if same_texels(src.footprint.offset as u32, sub, region.as_ref(), [x, y, z]) {
+                SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            let mut states = |state| ensure_state(list, if state == COPY_SOURCE { src.resource } else { dst.resource }, state);
+            let moved = within_subresource(list, to, &mut states, sub, [x, y, z], region);
+            self_move(moved, to, sub, [x, y, z], region);
             return;
         }
         ensure_state(list, dst.resource, COPY_DEST);
@@ -2450,6 +2616,123 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// (Kelvaroq 0060.) A region copy within one subresource is left out only where it lands on
+    /// itself.
+    #[cfg(windows)]
+    #[test]
+    fn alias_region_must_cover_the_same_texels() {
+        use super::same_texels;
+        let region = [3, 2, 1, 20, 8, 4];
+        assert!(same_texels(1, 1, None, [0; 3]));
+        assert!(same_texels(1, 1, Some(&region), [3, 2, 1]));
+        assert!(!same_texels(1, 0, None, [0; 3]));
+        assert!(!same_texels(1, 1, Some(&region), [0; 3]));
+        assert!(!same_texels(1, 1, None, [1, 0, 0]));
+    }
+
+    /// (Local, 2026-11-28.) On the host GPU: a region of a texture copied to another place of the
+    /// same subresource ([`within_subresource`], through a texture of its own) lands there, the
+    /// rest stays as it was, and a copy without a box is left out.
+    #[cfg(windows)]
+    #[test]
+    fn a_region_moves_within_its_subresource() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        const PITCH: usize = 256;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: a plain texture's description.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
+                .unwrap();
+        }
+        let texture = texture.unwrap();
+        // Texel (x, y) holds x + 16 y in its red byte.
+        let (upload, data) = host.shared_buffer((PITCH * 16) as u64).unwrap();
+        let (readback, back) = host.shared_buffer((PITCH * 16) as u64).unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                // SAFETY: inside the mapping.
+                unsafe { data.add(y * PITCH + x * 4).cast::<u32>().write((x + 16 * y) as u32) };
+            }
+        }
+        let footprint = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UINT,
+                        Width: 16,
+                        Height: 16,
+                        Depth: 1,
+                        RowPitch: PITCH as u32,
+                    },
+                },
+            },
+        };
+        let whole = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(&texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let list = host.new_list().unwrap();
+        let mut state = COPY_DEST;
+        let mut states = |wanted: u32| {
+            if wanted != state {
+                let barrier = crate::host::transition(&texture, D3D12_RESOURCE_STATES(state as i32), D3D12_RESOURCE_STATES(wanted as i32));
+                // SAFETY: an open list and a live texture.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                state = wanted;
+            }
+        };
+        // SAFETY: an open list; the texture in the copy destination state.
+        unsafe { list.list.CopyTextureRegion(&whole, 0, 0, 0, &footprint(&upload), None) };
+        states(COPY_SOURCE);
+        assert!(!within_subresource(&list, &texture, &mut states, 0, [8, 8, 0], None), "no box: left out");
+        // The 4x4 texels at (1, 2) to (9, 10), and a region that overlaps its place: (4, 0)-(8, 4)
+        // to (6, 0).
+        assert!(within_subresource(&list, &texture, &mut states, 0, [9, 10, 0], Some([1, 2, 0, 5, 6, 1])));
+        assert!(within_subresource(&list, &texture, &mut states, 0, [6, 0, 0], Some([4, 0, 0, 8, 4, 1])));
+        states(COPY_SOURCE);
+        // SAFETY: an open list; the texture in the copy source state.
+        unsafe { list.list.CopyTextureRegion(&footprint(&readback), 0, 0, 0, &whole, None) };
+        list.close();
+        host.execute(&[&list]);
+        if let Some(messages) = host.log_messages() {
+            eprintln!("device messages: {messages}");
+        }
+        // SAFETY: `execute` waited for the card; inside the mapping.
+        let texel = |x: usize, y: usize| unsafe { back.add(y * PITCH + x * 4).cast::<u32>().read() };
+        for j in 0..4 {
+            for i in 0..4 {
+                assert_eq!(texel(9 + i, 10 + j), (1 + i + 16 * (2 + j)) as u32, "moved texel {i}, {j}");
+                assert_eq!(texel(6 + i, j), (4 + i + 16 * j) as u32, "overlapping move {i}, {j}");
+            }
+        }
+        // Outside both destinations: as before.
+        for (x, y) in [(0, 0), (5, 5), (15, 15), (13, 9), (10, 4), (5, 3)] {
+            assert_eq!(texel(x, y), (x + 16 * y) as u32, "texel {x}, {y} unchanged");
+        }
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

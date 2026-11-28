@@ -17,7 +17,10 @@ param([string]$Label, [string]$More = '', [int]$WaitSeconds = 210, [string]$Swit
       [int]$CloseWait = 15,
       # -MoreKeys '150-158:L,170-180:W': more scripted keys after the Enter presses (VICTORY_KEYS' form; W/A/S/D is the left
       # stick, I/J/K/L the right one, also with a real pad connected since 2026-11-27 evening).
-      [string]$MoreKeys = '')
+      [string]$MoreKeys = '',
+      # -Mouse '-At 152 -Seconds 4 -Dx 20 -Then 168:4:-20:0': injected mouse motion (tools\mouse-inject.ps1's own
+      # parameters, seconds counted from the game's start as -Shots counts them; no quotes inside).
+      [string]$Mouse = '')
 $t0 = Get-Date
 while ((Get-Process victory -ErrorAction SilentlyContinue) -and ((Get-Date) - $t0).TotalSeconds -lt 30) { Start-Sleep 2 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { "victory is already running: not starting a trial"; return }
@@ -33,7 +36,9 @@ if ($MoreKeys) { $keys = "$keys,$MoreKeys" }
 if ($Detail -and $More -notmatch 'VICTORY_LOG') { $More = "VICTORY_LOG='victory_gpu::copystat=info,victory_gpu::host=info,victory_gpu::descriptor=info,victory_gpu::queue=info,victory_gpu::ab=info,victory_gpu::residency=info,victory_gpu::list=info,warn'; $More" }
 # Trials are of the diagnostics build unless a build is named (the launcher's own default is the lean one).
 if ($Switches -notmatch '-Build') { $Switches = "-Build zen2 $Switches" }
-$cmd = "& 'D:\LEONIDA\play.ps1' $Switches -More @{VICTORY_KEYS='$keys'; $More}"
+# Injected mouse motion comes with no click: the capture, which a click in the picture begins otherwise, is on from the start.
+if ($Mouse -and $More -notmatch 'VICTORY_MOUSE_CAPTURE_AT') { $More = "VICTORY_MOUSE_CAPTURE_AT='start'; $More" }
+$cmd = "& 'D:\LEONIDA\play.ps1' -NoSaved $Switches -More @{VICTORY_KEYS='$keys'; $More}"
 $began = Get-Date
 $p = Start-Process powershell -ArgumentList '-NoProfile', '-Command', $cmd -WindowStyle Minimized -PassThru
 if ($Spread) {
@@ -44,8 +49,11 @@ if ($Spread) {
 if ($Shots) {
     Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-File', 'D:\LEONIDA\tools\shots.ps1', '-Label', $Label, '-At', $Shots
 }
+if ($Mouse) {
+    Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"& 'D:\LEONIDA\tools\mouse-inject.ps1' $Mouse *> 'D:\LEONIDA\tools\mouse-inject-last.txt'`""
+}
 if ($Alternate) {
-    $ab = $Alternate -split '\|'
+    $ab =$Alternate -split '\|'
     Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-File', 'D:\LEONIDA\tools\altaff.ps1', '-A', "`"$($ab[0].Trim())`"", '-B', "`"$($ab[1].Trim())`""
 }
 if ($Priority) {

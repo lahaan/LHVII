@@ -128,6 +128,10 @@ pub use shader::{
 // (Local back-port (2026-11-27) of renderer port 5: its switch.)
 pub use shader::constants_raw;
 // (End of the local back-port of renderer port 5.)
+// (Local port (2026-11-28) of Kelvaroq 0041, VICTORY_MESH_LAUNCH: the mesh payload and the
+// amplification stage's register space.)
+pub use shader::{LAUNCH_SPACE, MESH_PAYLOAD_BYTES, mesh_payload, set_mesh_payload};
+// (End of the local port of VICTORY_MESH_LAUNCH.)
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -160,6 +164,98 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+// (Local back-port (2026-11-28) of VICTORY_EARLY_DEPTH (nv 41b4a05, unchanged up to nv 63b902f):
+// the switch and its rule. Every block of this back-port in this crate and in `victory-gpu`'s
+// `shader_cache.rs` ends at the line below that says so: `victory-gpu`'s `build.rs` keys
+// translations made without the switch on the sources without these blocks.)
+
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
+/// depth and stencil tests (and the depth write) run before the program, as
+/// HLSL's `[earlydepthstencil]` asks.
+pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
+/// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
+const DEPTH_STENCIL_EXPORT: u32 = 0b111;
+
+#[cfg(test)]
+thread_local! {
+    /// [`early_depth`] for the tests of one thread.
+    static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_EARLY_DEPTH=1`: a pixel program whose console code tests depth and
+/// stencil before it runs ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early
+/// depth-stencil test too (DXIL shader flag ForceEarlyDepthStencil). Without
+/// it the host tests after the program wherever the program writes to
+/// unordered views or discards, and its writes to unordered views land for
+/// pixels the depth test then rejects. The title's transparent pass (glass)
+/// keeps its nearest depth and motion with 64-bit atomics into a texture that
+/// a later full-screen draw writes into the scene depth and motion vectors
+/// with the depth test off: glass behind a character's hair took the hair's
+/// place there, and the heat-haze and in-scattering pass
+/// (731a39171b568298), which picks its effect by each pixel's distance, read
+/// those pixels at the glass's (or the world's beyond it) distance. Off by
+/// default. Part of the translation: the shader cache keys on it
+/// (`victory-gpu`'s does, while it is on).
+pub fn early_depth() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+}
+
+/// What a pixel program gets of its console code's early depth test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyDepth {
+    /// The console tests after the program (or it is no pixel program).
+    NotAsked,
+    /// D3D12's early test ([`early_depth`] on).
+    Given,
+    /// The late test: [`early_depth`] is off.
+    Off,
+    /// The late test: the program writes depth or stencil, which the early
+    /// test would not take.
+    Exports,
+}
+
+/// [`EarlyDepth`] of a pixel program with `db_shader_control` and these
+/// outputs, with [`early_depth`] `on`. Pure, for testing.
+///
+/// (nv's rule as it stands at 63b902f. A discard and a coverage export
+/// (MASK_EXPORT_ENABLE, `SV_Coverage`) do not keep the late test: with
+/// DEPTH_BEFORE_SHADER the console tests and writes depth before the program
+/// whatever it discards or exports, so neither can change the depth there
+/// either. Op-lite's version leaves coverage exports late too.)
+pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> EarlyDepth {
+    if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
+        EarlyDepth::NotAsked
+    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
+        // SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
+        || outputs.iter().any(|o| (17..=20).contains(&o.kind))
+    {
+        EarlyDepth::Exports
+    } else if on {
+        EarlyDepth::Given
+    } else {
+        EarlyDepth::Off
+    }
+}
+
+static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Pixel programs translated since the start whose console code tests depth
+/// before them ([`early_depth`]): given D3D12's early test, left with the
+/// late one because the switch is off, left with it because they write
+/// depth or stencil. (Translations served from the shader cache are not
+/// counted: a first run with the switch on translates every program anew.)
+pub fn early_depth_counts() -> [u64; 3] {
+    EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+// (End of the local back-port of VICTORY_EARLY_DEPTH.)
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
@@ -861,6 +957,15 @@ fn emit_program(
         }
         _ => 0,
     };
+    // (Local back-port (2026-11-28) of VICTORY_EARLY_DEPTH: as `lower` decides it, counted for
+    // a program that translates.)
+    let early = match &native.io {
+        crate::native::StageIo::Ps { db_shader_control, .. } => {
+            early_depth_of(*db_shader_control, &outputs, early_depth())
+        }
+        _ => EarlyDepth::NotAsked,
+    };
+    // (End of the local back-port of VICTORY_EARLY_DEPTH.)
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -872,6 +977,17 @@ fn emit_program(
         prims,
         mesh_stride,
     })?;
+    // (Local back-port (2026-11-28) of VICTORY_EARLY_DEPTH: the count.)
+    let counted = match early {
+        EarlyDepth::NotAsked => None,
+        EarlyDepth::Given => Some(0),
+        EarlyDepth::Off => Some(1),
+        EarlyDepth::Exports => Some(2),
+    };
+    if let Some(n) = counted {
+        EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // (End of the local back-port of VICTORY_EARLY_DEPTH.)
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1268,6 +1384,156 @@ mod tests {
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
     }
 
+    // (Local back-port (2026-11-28) of VICTORY_EARLY_DEPTH (nv 41b4a05): its tests, and ours
+    // of the translation without the switch.)
+
+    /// Which pixel programs keep the console's early depth test: those whose
+    /// `DB_SHADER_CONTROL` asks for it and that write neither depth nor
+    /// stencil, with the switch on.
+    #[test]
+    fn early_depth_is_given_where_the_console_tests_before_the_program() {
+        let el = |kind| SigElement {
+            name: "X".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let target = [el(16)];
+        // The title's transparent pass: early Z then late Z, kill, run for
+        // no-op colour writes, depth before the program.
+        let glass = 0x1450;
+        assert_eq!(early_depth_of(glass, &target, true), EarlyDepth::Given);
+        assert_eq!(early_depth_of(glass, &target, false), EarlyDepth::Off);
+        // Early Z then late Z alone is the hardware's choice, not the title's.
+        assert_eq!(early_depth_of(0x50, &target, true), EarlyDepth::NotAsked);
+        assert_eq!(early_depth_of(0, &target, true), EarlyDepth::NotAsked);
+        // A depth or stencil export keeps the late test.
+        assert_eq!(early_depth_of(glass | 1, &target, true), EarlyDepth::Exports);
+        assert_eq!(early_depth_of(glass | 4, &target, true), EarlyDepth::Exports);
+        for kind in 17..=20 {
+            assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true), EarlyDepth::Exports);
+        }
+    }
+
+    /// A pixel program writing one colour, with this `DB_SHADER_CONTROL`, the
+    /// switch as `on` for this thread: what `lower` declares, the translation
+    /// `emit` makes, and the counts before and after it.
+    fn early_depth_translation(db_shader_control: u32, on: bool) -> (bool, Vec<u8>, [u64; 3], [u64; 3]) {
+        EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(on)));
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_180F,
+            0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 1,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs,
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap();
+        let before = early_depth_counts();
+        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        let after = early_depth_counts();
+        EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+        (lowered.early_depth, out.dxil, before, after)
+    }
+
+    /// A pixel program whose console code tests depth before it declares
+    /// D3D12's early depth-stencil test (ShaderFlags bit 3) with
+    /// `VICTORY_EARLY_DEPTH` on, and not with it off nor where the console
+    /// tests after it; dxil.dll, where there is one, takes the declaration.
+    #[test]
+    fn the_consoles_early_depth_test_is_declared_with_the_switch() {
+        let (given, dxil, before, after) = early_depth_translation(0x1450, true);
+        assert!(given, "asked for and switched on: declared");
+        assert!(after[0] > before[0], "counted as given");
+        let (off, _, before, after) = early_depth_translation(0x1450, false);
+        assert!(!off, "switched off: the late test, as before");
+        assert!(after[1] > before[1], "counted as left late");
+        let (late, _, _, _) = early_depth_translation(0, true);
+        assert!(!late, "the console tests after the program: the late test");
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil.clone()).unwrap();
+        }
+        let _ = dxil;
+    }
+
+    /// (Ours.) Without the switch the program translates to the bytes it did before the switch
+    /// was brought in (their FNV-1a, taken from the translator as it was, 2026-11-28), whatever
+    /// its `DB_SHADER_CONTROL`; with it, where the console tests before it, to other bytes. So
+    /// translations cached without the switch are still right (`victory-gpu`'s `build.rs` keys
+    /// them on the sources without this back-port's blocks).
+    #[test]
+    fn without_the_early_depth_switch_translations_are_as_before() {
+        // (The switches the translator reads, as `build.rs` lists them.)
+        let ours = ["VICTORY_SHADER_SOURCE_HASH", "VICTORY_SHADER_SWITCHES"];
+        let mut switches = env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty() && !ours.contains(n));
+        if let Some(set) = switches.find(|n| std::env::var_os(n).is_some()) {
+            eprintln!("{set} is set: the translations may differ from the recorded ones; skipped");
+            return;
+        }
+        let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
+        const BEFORE: u64 = 0x0dfa_e02b_1d51_8ed1;
+        for db_shader_control in [0x1450, 0x1050, 0x1451, 0] {
+            let (_, off, _, _) = early_depth_translation(db_shader_control, false);
+            assert_eq!(fnv(&off), BEFORE, "{db_shader_control:#x}: the translation without the switch changed");
+            let (given, on, _, _) = early_depth_translation(db_shader_control, true);
+            assert_eq!(given, db_shader_control & 0x1001 == 0x1000);
+            assert_eq!(fnv(&on) != BEFORE, given, "{db_shader_control:#x}: the switch changes a translation it gives the test to, and no other");
+        }
+    }
+
+    // (End of the local back-port of VICTORY_EARLY_DEPTH.)
     /// A pixel program with an ordered section, as the console compiler
     /// makes one of rasterizer ordered views (the title's hair cards keep
     /// their nearest layers that way): the wait for overlapped waves is
@@ -2051,6 +2317,256 @@ mod tests {
         }
     }
 
+    // (Local port (2026-11-28) of Kelvaroq 0041, VICTORY_MESH_LAUNCH: its tests.)
+    /// The triangle mesh program translated with the mesh payload ([`super::mesh_payload`]) on or
+    /// off, on this thread alone.
+    fn payload_mesh(prim: u32, payload: bool) -> HostShader {
+        super::shader::MESH_PAYLOAD_HERE.set(Some(payload));
+        let ms = triangle_mesh(prim);
+        super::shader::MESH_PAYLOAD_HERE.set(None);
+        ms.unwrap_or_else(|e| panic!("{prim:#x}: {e}"))
+    }
+
+    /// The payload bytes a mesh shader's PSV0 says (MSInfo, after the group-shared and
+    /// view-dependent bytes).
+    fn psv_payload(dxil: &[u8]) -> u32 {
+        let c = Container::parse(dxil).unwrap();
+        let psv = c.part(FourCC::PSV0).expect("a PSV0 part").data;
+        u32::from_le_bytes(psv[12..16].try_into().unwrap())
+    }
+
+    /// (Ours.) Without the switch the mesh programs translate to the bytes they did before the
+    /// mesh launch was brought in (their FNV-1a, taken from the translator as it was,
+    /// 2026-11-28); with it to other bytes, whose mesh state and PSV0 say four bytes of payload.
+    /// So translations cached without the switch are still right (`victory-gpu`'s `build.rs` keys
+    /// them on the sources without this port's blocks).
+    #[test]
+    fn without_the_mesh_launch_switch_translations_are_as_before() {
+        // (The switches the translator reads, as `build.rs` lists them.)
+        let ours = ["VICTORY_SHADER_SOURCE_HASH", "VICTORY_SHADER_SWITCHES"];
+        let mut switches = env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty() && !ours.contains(n));
+        if let Some(set) = switches.find(|n| std::env::var_os(n).is_some()) {
+            eprintln!("{set} is set: the translations may differ from the recorded ones; skipped");
+            return;
+        }
+        let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
+        // (Taken with the translator of the tree the port was brought into, 2026-11-28.)
+        const BEFORE: [(u32, u64); 3] = [
+            (TRIANGLE, 0xe4e4_853b_7d47_2f64),
+            (TRIANGLE | EDGE_FLAGS, 0xfbd9_ccd7_6858_4c99),
+            (TRIANGLE | EDGE_FLAGS | CULL, 0x9780_464e_e257_8b1b),
+        ];
+        for (prim, before) in BEFORE {
+            let off = payload_mesh(prim, false);
+            assert_eq!(fnv(&off.dxil), before, "{prim:#x}: the translation without the switch changed");
+            assert_eq!(psv_payload(&off.dxil), 0, "{prim:#x}: no payload without the switch");
+            let on = payload_mesh(prim, true);
+            assert_ne!(fnv(&on.dxil), before, "{prim:#x}: the switch changes the translation");
+            assert_eq!(psv_payload(&on.dxil), super::MESH_PAYLOAD_BYTES, "{prim:#x}: the payload in PSV0");
+            // What the host binds is the same either way.
+            assert_eq!(
+                (on.user_data_dwords(), on.root_srvs.len(), on.root_uavs.len()),
+                (off.user_data_dwords(), off.root_srvs.len(), off.root_uavs.len())
+            );
+        }
+        // The process-wide switch is off unless the host turns it on.
+        assert!(!super::mesh_payload());
+    }
+
+    /// A mesh program translated with the payload is taken by dxil.dll, where there is one.
+    #[test]
+    #[cfg(windows)]
+    fn a_payload_mesh_shader_validates() {
+        let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) else {
+            eprintln!("no dxil.dll; skipped");
+            return;
+        };
+        for prim in [TRIANGLE, TRIANGLE | EDGE_FLAGS | CULL] {
+            v.validate(&mut payload_mesh(prim, true).dxil.clone()).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+        }
+    }
+
+    /// On the host GPU (and on WARP, where it has mesh shaders): a mesh program translated with
+    /// the payload draws without an amplification stage (the "plain" pipeline of `victory-gpu`'s
+    /// launch, and every mesh pipeline of a run that may turn the launch on), and behind the
+    /// launch stage of `victory-gpu` (`launch_code.rs`, its bytes as they are) given a group count
+    /// the CPU knows: one group draws the triangle, none draws nothing. A mesh program without the
+    /// payload behind the stage is said (the runtime is expected to refuse it).
+    #[test]
+    #[cfg(windows)]
+    fn a_payload_mesh_shader_draws_with_and_without_the_launch_stage() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+        #[allow(dead_code)]
+        mod launch_code {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../victory-gpu/src/launch_code.rs"));
+        }
+        if launch_code::code().is_empty() {
+            eprintln!("no launch stage code (VICTORY_MESH_LAUNCH_CODE); skipped");
+            return;
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let ps = constant_color();
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            // SAFETY: the query writes the structure of the given size.
+            let queried = unsafe {
+                host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut options).cast(), size_of_val(&options) as u32)
+            };
+            if queried.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+                eprintln!("no mesh shaders on the {label} device; skipped");
+                continue;
+            }
+            let draw = |root: &ID3D12RootSignature, pso: &ID3D12PipelineState, roots: Vec<(u32, Root)>| {
+                let texels = host
+                    .draw(
+                        root,
+                        pso,
+                        &Draw { roots, textures: &[], samplers: &[], vertices: &[], stride: 0, size: (16, 16), mesh_groups: 1 },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                texels.iter().filter(|t| **t == [1.0, 0.5, 0.25, 1.0]).count()
+            };
+            let ms = payload_mesh(TRIANGLE, true);
+            // Without an amplification stage.
+            let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+            let plain = host
+                .mesh_pipeline_with(&root, &ms.dxil, &ps)
+                .unwrap_or_else(|e| panic!("{label}: a mesh shader with a payload and no amplification stage refused: {e}"));
+            assert_eq!(draw(&root, &plain, vec![(0, Root::Constants(vec![0]))]), 256, "{label}: without the stage");
+            // Behind the launch stage: the mesh stage's user data, then the stage's three
+            // parameters (`victory-gpu`'s `launch::params`).
+            let mut params = vec![D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: super::USER_DATA_SPACE,
+                        Num32BitValues: ms.user_data_dwords().max(1),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
+            }];
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: super::LAUNCH_SPACE, Num32BitValues: 1 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_AMPLIFICATION,
+            });
+            for kind in [D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV] {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 0,
+                            RegisterSpace: super::LAUNCH_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_AMPLIFICATION,
+                });
+            }
+            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: params.len() as u32,
+                        pParameters: params.as_ptr(),
+                        NumStaticSamplers: 0,
+                        pStaticSamplers: std::ptr::null(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    },
+                },
+            };
+            // SAFETY: the description points at live arrays; the blob is read before it goes.
+            let launch_root: ID3D12RootSignature = unsafe {
+                let mut blob: Option<ID3DBlob> = None;
+                D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).unwrap();
+                let blob = blob.unwrap();
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                host.device.CreateRootSignature(0, bytes).unwrap()
+            };
+            let launched = |ms: &[u8]| {
+                #[repr(C, align(8))]
+                struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+                #[repr(C)]
+                struct Stream {
+                    root: Sub<*mut std::ffi::c_void>,
+                    amplification: Sub<D3D12_SHADER_BYTECODE>,
+                    ms: Sub<D3D12_SHADER_BYTECODE>,
+                    ps: Sub<D3D12_SHADER_BYTECODE>,
+                    blend: Sub<D3D12_BLEND_DESC>,
+                    mask: Sub<u32>,
+                    raster: Sub<D3D12_RASTERIZER_DESC>,
+                    depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+                    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+                    samples: Sub<DXGI_SAMPLE_DESC>,
+                }
+                let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
+                let mut blend = D3D12_BLEND_DESC::default();
+                for rt in &mut blend.RenderTarget {
+                    rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+                }
+                let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+                targets.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                let mut stream = Stream {
+                    root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, launch_root.as_raw()),
+                    amplification: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, code(launch_code::code())),
+                    ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(ms)),
+                    ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(&ps)),
+                    blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
+                    mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
+                    raster: Sub(
+                        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+                        D3D12_RASTERIZER_DESC {
+                            FillMode: D3D12_FILL_MODE_SOLID,
+                            CullMode: D3D12_CULL_MODE_NONE,
+                            DepthClipEnable: true.into(),
+                            ..Default::default()
+                        },
+                    ),
+                    depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
+                    targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+                    samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }),
+                };
+                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of::<Stream>(),
+                    pPipelineStateSubobjectStream: (&raw mut stream).cast(),
+                };
+                let device: ID3D12Device2 = host.device.cast().unwrap();
+                // SAFETY: the stream points at live data and outlives the call.
+                unsafe { device.CreatePipelineState::<ID3D12PipelineState>(&desc) }
+            };
+            let pso = launched(&ms.dxil)
+                .unwrap_or_else(|e| panic!("{label}: the mesh pipeline with the launch stage refused: {e}"));
+            // The stage's root constant: a group count the CPU knows (`launch::Launch::Direct`).
+            let at = |direct: u32| vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![direct]))];
+            assert_eq!(draw(&launch_root, &pso, at(1)), 256, "{label}: one group launched by the stage");
+            assert_eq!(draw(&launch_root, &pso, at(0)), 0, "{label}: no group");
+            assert_eq!(draw(&launch_root, &pso, at(70_000)), 256, "{label}: a count over the host's bound, cut to 65,535 groups");
+            // Without the payload the stage's four bytes have nothing to meet.
+            match launched(&payload_mesh(TRIANGLE, false).dxil) {
+                Ok(_) => eprintln!("{label}: a mesh shader without a payload behind the launch stage was TAKEN"),
+                Err(e) => eprintln!("{label}: a mesh shader without a payload behind the launch stage is refused: {e}"),
+            }
+            eprintln!("{label}: a payload mesh shader drew with and without the launch stage");
+            ran += 1;
+        }
+        if ran == 0 {
+            eprintln!("no device with mesh shaders; skipped");
+        }
+    }
+    // (End of the local port of VICTORY_MESH_LAUNCH.)
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
     /// barycentrics, `SPI_PS_INPUT_ADDR` bit 0) runs at sample frequency:
     /// DXC's PSV0 says so in PSInfo.SampleFrequency (runtime info byte 1)
@@ -2791,6 +3307,160 @@ mod tests {
     }
 
     // (End of the local back-port of renderer port 5.)
+
+    // (nv feb90ad.) Exercise the fixup with independent q/den/num, not only a
+    // complete division sequence: the important q=NaN corner cannot be
+    // assumed away.
+    fn div_fixup_corner_fixture() -> super::lower::Lowered {
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+            0x340E_0084, // v_lshlrev_b32 v7, 4, v0 (16 bytes a lane)
+            0xE038_1000,
+            0x8002_0107, // buffer_load_dwordx4 v[1:4], v7, s[8:11], 0 offen (q, den, num, pad)
+            0xD55F_0001,
+            0x040E_0501, // v_div_fixup_f32 v1, v1, v2, v3
+            0x340E_0082, // v_lshlrev_b32 v7, 2, v0
+            0xE070_1000,
+            0x8003_0107, // buffer_store_dword v1, v7, s[12:15], 0 offen
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 9,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                crate::UsedResource {
+                    kind: crate::ResourceType::Srv,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                crate::UsedResource {
+                    kind: crate::ResourceType::Uav,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [12, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        super::lower::lower(&super::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap()
+    }
+
+    /// (nv feb90ad.)
+    #[test]
+    fn div_fixup_corner_program_lowers_without_gpu() {
+        let l = div_fixup_corner_fixture();
+        assert!(!l.dxil.is_empty());
+    }
+
+    /// (nv feb90ad.) `v_div_fixup_f32` with a NaN quotient and a zero or
+    /// infinite operand gives the operand's 0 or infinity, as the console does;
+    /// NaN operands come out quiet.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an explicitly available D3D12 adapter"]
+    fn div_fixup_corner_program_executes_on_gpu() {
+        let l = div_fixup_corner_fixture();
+        let dxil = l.dxil;
+        let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
+        let cs = super::HostShader {
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        // (q, den, num, wanted)
+        let cases: [(u32, u32, u32, u32); 12] = [
+            (0x7fc00000, 0x3f800000, 0x00000000, 0x00000000),
+            (0x7fc00000, 0xbf800000, 0x00000000, 0x80000000),
+            (0x7fc00000, 0xbf800000, 0x80000000, 0x00000000),
+            (0x7fc00000, 0x7f800000, 0x3f800000, 0x00000000),
+            (0x7fc00000, 0xff800000, 0x40400000, 0x80000000),
+            (0x7fc00000, 0x00000000, 0x3f800000, 0x7f800000),
+            (0x7fc00000, 0x3f800000, 0x7f800000, 0x7f800000),
+            (0x7fc00000, 0x3f800000, 0x3f800000, 0x7f800000),
+            (0x7fc00000, 0x00000000, 0x00000000, 0xffc00000),
+            (0x7fc00000, 0x7f800000, 0x7f800000, 0xffc00000),
+            (0x40000000, 0x3f800000, 0x7fa00000, 0x7fe00000),
+            (0x40000000, 0xffa00000, 0x3f800000, 0xffe00000),
+        ];
+        let inputs: Vec<u32> = cases.iter().flat_map(|&(q, d, n, _)| [q, d, n, 0]).collect();
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    roots: vec![(0, super::host::Root::Constants(vec![0, 0, 0, 0, 0]))],
+                    views: &[
+                        super::host::View::Buffer { data: &inputs, stride: super::host::Stride::Raw },
+                        super::host::View::RawUav(64),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        for (i, case) in cases.iter().enumerate() {
+            assert_eq!(out[0][i], case.3, "q={:#010x} den={:#010x} num={:#010x}", case.0, case.1, case.2);
+        }
+    }
+
     #[test]
     fn valu_div_f32_sequence_executes_on_gpu() {
         let words: &[u32] = &[

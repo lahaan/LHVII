@@ -333,6 +333,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 gone = hold * max(cells[CELLS].rgb - cells[2 * CELLS + 1].rgb, 0.0);
     found = (lerp(found, cells[CELLS].rgb, 0.2) + gone) * level * open;
     float3 was = unpack(light[p]);
+#ifdef DROP_VIOLET
+    // (Local, 2026-11-28, from VIctory-NVIDIA 826ba15, which has the first line
+    // from VIctory-Belobug-AMD: `VICTORY_AMBIENT_VIOLET=0` leaves them.)
+    // Magenta/violet leftovers of other memory in the probes' light (green far
+    // under red and blue): dropped. The cap below goes by brightness, which
+    // counts blue for little, so they passed it and lit surfaces purple.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind (blue over 2.5x green and over red), which the line
+    // above leaves as a faint violet. The sky's light keeps green above 0.4x
+    // blue and sunsets keep blue low: neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+#endif
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -407,7 +419,9 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        // (`VICTORY_AMBIENT_VIOLET=0`: the probes' violet leftovers are kept, as before 2026-11-28.)
+        let violet = if std::env::var_os("VICTORY_AMBIENT_VIOLET").is_some_and(|v| v == "0") { "" } else { "#define DROP_VIOLET\n" };
+        let code = crate::host::compile(&format!("#define {part}\n{violet}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {

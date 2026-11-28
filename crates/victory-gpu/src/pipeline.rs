@@ -213,17 +213,27 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
+    let program = programs.into_iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    });
+    // (Local port, 2026-11-28, `VICTORY_TABLE_NAMED_ONLY`) What the code reads of
+    // its tables, found only when the switch may be on and the program has tables,
+    // on a thread of its own (some 7 ms a program): not part of the translation,
+    // which stays as it was.
+    let named = program.as_ref().is_some_and(|p| {
+        crate::draw::named::wanted() && p.used.iter().any(|u| u.root == victory_shader::RootType::Table)
+    });
+    let (used, program) = match program {
+        Some(p) if named => (p.used.clone(), Some(p)),
+        p => (p.map(|p| p.used).unwrap_or_default(), None),
+    };
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    if let Some(program) = program {
+        crate::draw::named::later(program, used.clone(), host.root_indexed_views.clone(), tables.named_later());
+    }
     Ok(Translated {
         host,
         threads,
@@ -331,6 +341,10 @@ pub(crate) fn builder_rests(why: &'static str) {
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    // (Local port, 2026-11-28, of Kelvaroq 0061: nothing made with `VICTORY_NO_DRAWS=1`.)
+    if no_draws() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,10 +467,33 @@ pub(crate) fn bound(this: This) {
 /// use starts that, see [`make`]).
 #[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || no_draws() {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// (Local port, 2026-11-28, of Kelvaroq 0061.) `VICTORY_NO_DRAWS=1`, a measuring mode: no host
+/// pipeline is handed out and none is made (none started at the title's creation of a pipeline,
+/// none for the ray-tracing structure builder), so no shader is translated and every draw,
+/// dispatch and indirect execution of the title is dropped at its first line, before binding,
+/// tables, refreshes or clamps. The title runs as before (its code, its lists' calls into ours,
+/// barriers, copies, resources, page mappings, streaming, submission and present); the picture is
+/// black, and what the title reads back of the card's work is empty. A run's frame time then is
+/// the title's code and our services without our per-draw work. Read once; off by default.
+#[cfg(windows)]
+pub(crate) fn no_draws() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_DRAWS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_NO_DRAWS=1: no host pipeline is made or handed out, nothing of the title is drawn or dispatched \
+                 (a measuring mode: the frame without our per-draw work; the picture stays black)"
+            );
+        }
+        on
+    })
 }
 
 /// Host pipelines queued and not made yet.
@@ -516,6 +553,11 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
+    // (Local port, 2026-11-28, of Kelvaroq 0061: with `VICTORY_NO_DRAWS=1` every draw is dropped;
+    // no reason is worked out for each.)
+    if no_draws() {
+        return;
+    }
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {
@@ -570,8 +612,11 @@ fn hand_out(
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
+    // (Local port, 2026-11-28, of Kelvaroq 0061: none started with `VICTORY_NO_DRAWS=1`.)
     #[cfg(windows)]
-    make::early(&host);
+    if !no_draws() {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]

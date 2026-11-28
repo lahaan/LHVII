@@ -151,7 +151,7 @@ fn size_line_ms() -> u64 {
 /// system moves the card's memory out); the host copies of textures by kind;
 /// the texture blocks against the bytes held in them; staging; host copies
 /// of title memory (PC side) and their card sides; the tables of title
-/// textures; the queue of textures picked by index (waiting, held for room,
+/// textures and (2026-11-28) of views; the queue of textures picked by index (waiting, held for room,
 /// passes without room, uploads again of textures found changed); host
 /// textures that only slots or lists hold after we let go of them
 /// (`crate::resource::ORPHANS`); dynamic slots given back still holding a
@@ -192,6 +192,8 @@ fn size_line(physical: u64, commit: u64) {
     let [blocks, held_in_blocks, empty_blocks] = crate::pool::texture_blocks();
     let [copies, copies_bytes, card_bytes, card_twins] = crate::shadow::size_counts();
     let [placed, placed_raw, titles] = crate::resource::table_sizes();
+    // (Local, 2026-11-28) And the table of views (`crate::descriptor::views_sizes`).
+    let views = crate::descriptor::views_sizes();
     let orphans = crate::resource::ORPHANED.each_ref().map(|o| o.load(Relaxed));
     let evicted = crate::resource::EVICTED.each_ref().map(|e| e.load(Relaxed));
     let (held, dynamic) =
@@ -200,6 +202,9 @@ fn size_line(physical: u64, commit: u64) {
     let full = crate::draw::HEAP_TEXTURES_FULL.load(Relaxed);
     let changed = crate::draw::HEAP_TEXTURES_RECHECKED[1].load(Relaxed);
     let nulled = crate::descriptor::host::RELEASED_NULL.load(Relaxed);
+    // (Local, 2026-11-28) The buffers made ahead (`crate::ahead`,
+    // `VICTORY_BUFFERS_AHEAD`): in the card's use above already, as resident.
+    let ahead = crate::ahead::census();
     let now_totals = [kinds[2], kinds[3], full, changed, evicted[4], evicted[5], evicted[2], evicted[3], evicted[8], nulled];
     let since: [u64; 10] = {
         let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -223,19 +228,26 @@ fn size_line(physical: u64, commit: u64) {
          or lists={orph_n} {orph_mb} MB (of released title textures {orph_rel_n} {orph_rel_mb} MB), let go at last total={orph_gone_n} \
          {orph_gone_mb} MB | texture blocks={blocks_mb} MB held={held_mb} MB empty={empty_mb} MB | staging={staging_n} {staging_mb} MB \
          | title memory copies={copies} {copies_mb} MB, card sides={card_mb} MB (+{twins_mb} MB twins) | tables placed={placed} \
-         raw={placed_raw} titles={titles} | picked by index: queue={q_slots} due={q_due} away={q_away} held for room={held} \
+         raw={placed_raw} titles={titles} views={views_n} free={views_free} shapes={views_shapes} ownerless={views_ownerless} \
+         freed by the cap total={views_capped} | picked by index: queue={q_slots} due={q_due} away={q_away} held for room={held} \
          refused last pass={refused} passes without room since={full_since} total={full}, uploaded again as changed since={changed_since} \
          total={changed} | idle sweep let go since={let_n} {let_mb} MB, tier {tier} | evict picked total={ev_picked_n} {ev_picked_mb} MB, \
          let go since={ev_n} {ev_mb} MB total={ev_total_n} {ev_total_mb} MB, came back since={back_n} {back_mb} MB total={back_total_n} \
          {back_total_mb} MB, slots nulled total={ev_slots}, given up total={ev_given_up}; requeue sweep addresses since={swept_since} \
          total={swept} | dynamic slots taken={dyn_taken}, given back holding={dyn_holding}, made null on release since={nulled_since} \
-         | census {census_ms:.1} ms",
+         | buffers made ahead in store pc={ahead_pc} card={ahead_card} ({ahead_mb} MB), taken total pc={ahead_pc_taken} \
+         card={ahead_card_taken} | census {census_ms:.1} ms",
         budget_mb = mb(budget),
         used_mb = mb(used),
         adjusted_mb = mb(adjusted),
         line_mb = mb(line),
         full_now = crate::resource::card_full(),
         shared_mb = mb(shared),
+        ahead_pc = ahead[0],
+        ahead_card = ahead[1],
+        ahead_mb = mb((ahead[0] + ahead[1]) * crate::ahead::SIZE),
+        ahead_pc_taken = ahead[2],
+        ahead_card_taken = ahead[3],
         phys_mb = mb(physical),
         commit_mb = mb(commit),
         hosts_n = hosts[0],
@@ -295,6 +307,11 @@ fn size_line(physical: u64, commit: u64) {
         dyn_holding = dynamic[0],
         nulled_since = since[9],
         census_ms = census[15] as f64 / 1e3,
+        views_n = views[0],
+        views_free = views[1],
+        views_shapes = views[2],
+        views_ownerless = views[3],
+        views_capped = views[4],
     );
 }
 

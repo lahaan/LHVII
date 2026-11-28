@@ -250,6 +250,9 @@ impl Pool {
     }
 
     fn help(&self) {
+        // (Local, 2026-11-28, from nv 80c70b7) The thread that calls `each`
+        // waits for this one's share (`VICTORY_HELPERS_RAISED`).
+        let mut priority = crate::cores::Priority::new();
         let mut state = self.state();
         loop {
             let Some((work, i)) = take(&mut state) else {
@@ -262,6 +265,7 @@ impl Pool {
             // SAFETY: counted in `running`, so `each` has not returned.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
             working.end();
+            priority.keep();
             state = self.state();
             state.running -= 1;
             state.panicked |= ran.is_err();

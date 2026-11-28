@@ -398,6 +398,212 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// (Local port, 2026-11-28, of Kelvaroq 0041, `VICTORY_MESH_LAUNCH`) A mesh pipeline of a run
+    /// that may launch indirect mesh records on the card ([`crate::launch::payload`]) whose root
+    /// signature has the launch stage's parameters: they, and its other form ([`Launch`]).
+    pub(crate) launch: Option<Launch>,
+}
+
+// (Local port, 2026-11-28, of Kelvaroq 0041, `VICTORY_MESH_LAUNCH`: the two forms of a mesh
+// pipeline, from here to `make_aside`.)
+/// What a mesh pipeline with the launch stage's parameters has besides its `pso`: where those
+/// parameters are, and its other form. `pso` is the form the switch asked for when the pipeline
+/// was made ([`crate::launch::on`]: with the amplification stage of `crate::launch`, else without);
+/// the other is made when a draw first wants it: the form with the stage by a thread of ours
+/// beside the title's (the draws that want it are clamped and drawn without the stage until it is
+/// there), the form without it at once, on the recording thread that wants it (a count buffer,
+/// several records, an "off" phase of `VICTORY_AB`: no draw can go without it). So a pipeline has
+/// at most two, the second only once wanted; both have the same root signature, so a draw moves
+/// from one to the other with `SetPipelineState` alone, its root arguments kept.
+pub(crate) struct Launch {
+    /// The direct group count, the record, the budget.
+    pub(crate) roots: [u32; 3],
+    /// `pso` is the form with the stage.
+    first_launched: bool,
+    other: Arc<OtherForm>,
+}
+
+/// The form of a mesh pipeline that was not made first ([`Launch`]).
+struct OtherForm {
+    /// With the stage (else without).
+    launched: bool,
+    made: std::sync::OnceLock<Option<ID3D12PipelineState>>,
+    /// Given to the thread that makes forms with the stage ([`make_aside`]).
+    asked: std::sync::atomic::AtomicBool,
+    root: ID3D12RootSignature,
+    root_blob: Vec<u8>,
+    ms: Arc<Shader>,
+    ps: Option<Arc<Shader>>,
+    /// The title's state (a mesh pipeline's: no input elements).
+    graphics: GraphicsState,
+    depth_bounds: bool,
+    static_samplers: bool,
+    shaders: String,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the graphics state of a mesh pipeline has no input
+// elements (whose names it points into) and is only read.
+unsafe impl Send for OtherForm {}
+// SAFETY: as above.
+unsafe impl Sync for OtherForm {}
+// SAFETY: as above.
+unsafe impl Send for Launch {}
+// SAFETY: as above.
+unsafe impl Sync for Launch {}
+
+impl GraphicsState {
+    /// A copy of a mesh pipeline's state (no input elements).
+    fn mesh_copy(&self) -> GraphicsState {
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
+
+impl OtherForm {
+    /// Makes the form (on the calling thread); `None` if the host refused it.
+    fn build(&self) -> Option<ID3D12PipelineState> {
+        let host = host()?;
+        let form = if self.launched { "with the launch stage" } else { "without the launch stage" };
+        super::library::label(format!("{} {form}", self.shaders));
+        let _samplers = super::library::with_static_samplers(self.static_samplers);
+        let code = |s: &Arc<Shader>| {
+            s.translated().map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                BytecodeLength: t.host.dxil.len(),
+            })
+        };
+        let ps = self.ps.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), code);
+        let made = mesh_form(
+            &host.device,
+            (&self.root, &self.root_blob),
+            code(&self.ms),
+            ps,
+            &self.graphics,
+            self.depth_bounds,
+            self.launched,
+        );
+        use std::sync::atomic::Ordering::Relaxed;
+        match made {
+            Ok(pso) => {
+                crate::launch::FORMS[if self.launched { 1 } else { 3 }].fetch_add(1, Relaxed);
+                tracing::info!(shaders = %self.shaders, "host mesh pipeline {form}, made when a draw first wanted it");
+                crate::host::name(&pso, || format!("{} {form}", self.shaders));
+                Some(pso)
+            }
+            Err(e) => {
+                crate::launch::FORMS[if self.launched { 4 } else { 5 }].fetch_add(1, Relaxed);
+                if self.launched {
+                    refused_launched(&e, &self.shaders);
+                } else {
+                    tracing::warn!(
+                        error = %e,
+                        shaders = %self.shaders,
+                        "host mesh pipeline refused without the launch stage: its draws that the stage does not take are dropped"
+                    );
+                }
+                host.log_messages();
+                None
+            }
+        }
+    }
+
+    /// The form, made now if it is not made yet (waiting for another thread making it).
+    fn now(&self) -> Option<&ID3D12PipelineState> {
+        self.made.get_or_init(|| self.build()).as_ref()
+    }
+}
+
+/// A pipeline's form with the stage refused by the host: said the first time (with the error,
+/// counted on the launch line after: `crate::launch::FORMS`); its records are clamped as before.
+fn refused_launched(e: &windows::core::Error, shaders: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            error = %e,
+            shaders,
+            "host mesh pipeline refused with the launch stage (VICTORY_MESH_LAUNCH): made without it, its records clamped as \
+             before (said once; counted on the mesh launch line)"
+        );
+    });
+}
+
+impl HostPipeline {
+    /// A mesh pipeline's form with the launch stage, if it has one and it is made; else why its
+    /// records are clamped (a form not made yet is asked for here, made aside, [`make_aside`]).
+    pub(crate) fn launched_form(&self) -> Result<&ID3D12PipelineState, crate::launch::Count> {
+        let Some(l) = &self.launch else {
+            return Err(crate::launch::Count::NoStage);
+        };
+        if l.first_launched {
+            return Ok(&self.pso);
+        }
+        match l.other.made.get() {
+            Some(Some(pso)) => Ok(pso),
+            Some(None) => Err(crate::launch::Count::NoStage),
+            None => {
+                if !l.other.asked.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    make_aside(l.other.clone());
+                }
+                Err(crate::launch::Count::NotYet)
+            }
+        }
+    }
+
+    /// The pipeline's form without the launch stage (`pso` for every other pipeline): made now
+    /// if the one with the stage was made first; `None` if the host refused it.
+    pub(crate) fn plain_form(&self) -> Option<&ID3D12PipelineState> {
+        match &self.launch {
+            Some(l) if l.first_launched => l.other.now(),
+            _ => Some(&self.pso),
+        }
+    }
+}
+
+/// Makes a mesh pipeline's form with the launch stage on a thread of ours, below the title's
+/// own (one thread, in the order asked; it saves the pipeline library as the workers do).
+fn make_aside(form: Arc<OtherForm>) {
+    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Arc<OtherForm>>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<Arc<OtherForm>>();
+        let spawned = std::thread::Builder::new().name("victory-launch-forms".into()).spawn(move || {
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            for form in from {
+                form.made.get_or_init(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| form.build())).unwrap_or_else(|_| {
+                        tracing::warn!(shaders = %form.shaders, "host mesh pipeline build with the launch stage panicked");
+                        None
+                    })
+                });
+                super::library::save(false);
+            }
+        });
+        match spawned {
+            Ok(_) => Some(to),
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread for mesh pipelines with the launch stage: their records stay clamped");
+                None
+            }
+        }
+    });
+    if let Some(queue) = queue {
+        let _ = queue.send(form);
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -592,13 +798,44 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        // (Local port, 2026-11-28, of Kelvaroq 0041, `VICTORY_MESH_LAUNCH`) A mesh pipeline of a
+        // run that may launch its records on the card: the launch stage's three parameters after
+        // ours, where the root signature has room for their five words (64 in all); else it is
+        // made without them and keeps its form without the stage, its records clamped.
+        let mut launch_roots = None;
+        if mesh.is_some() && crate::launch::payload() {
+            if root_words(&params) + crate::launch::ROOT_WORDS <= 64 {
+                let first = params.len() as u32;
+                params.extend(crate::launch::params());
+                launch_roots = Some([first, first + 1, first + 2]);
+            } else {
+                crate::launch::FORMS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(?shaders, words = root_words(&params), "a mesh pipeline without room for the launch stage's parameters: its records are clamped");
+            }
+        }
+        let made = root_signature(&host.device, &params, &samplers, compute.is_some());
+        let made = match (made, launch_roots) {
+            (Err(e), Some([first, ..])) => {
+                tracing::warn!(error = %e, ?shaders, "host root signature refused with the launch stage's parameters: made without them");
+                params.truncate(first as usize);
+                launch_roots = None;
+                crate::launch::FORMS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                root_signature(&host.device, &params, &samplers, compute.is_some())
+            }
+            (made, _) => made,
+        };
+        // (End of the local port of VICTORY_MESH_LAUNCH.)
+        let (root, root_blob) = match made {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
                 return None;
             }
         };
+        // (Local, 2026-11-28, from foxhound 7fa0e95) Not from the library if it
+        // has static samplers (their places in the driver's table differ
+        // between runs: `library::with_static_samplers`).
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -644,6 +881,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                launch: None,
             });
         }
         let Some(g) = g else {
@@ -665,6 +903,70 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
+        // (Local port, 2026-11-28, of Kelvaroq 0041, `VICTORY_MESH_LAUNCH`) A run that may launch
+        // mesh records on the card: its mesh pipelines in the form the switch asks for now, with
+        // or without the launch stage (`Launch`), named apart from those of runs without it.
+        if mesh.is_some() && crate::launch::payload() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let first_launched = launch_roots.is_some() && crate::launch::on();
+            let made = |launched| mesh_form(&host.device, (&root, &root_blob), code(0), code(1), g, depth_bounds, launched);
+            let (pso, first_launched) = match made(first_launched) {
+                Ok(pso) => (pso, first_launched),
+                Err(e) if first_launched => {
+                    crate::launch::FORMS[4].fetch_add(1, Relaxed);
+                    refused_launched(&e, &format!("{shaders:?}"));
+                    host.log_messages();
+                    launch_roots = None;
+                    match made(false) {
+                        Ok(pso) => (pso, false),
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                            host.log_messages();
+                            return None;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                    host.log_messages();
+                    return None;
+                }
+            };
+            crate::launch::FORMS[if first_launched { 0 } else { 2 }].fetch_add(1, Relaxed);
+            let launch = launch_roots.map(|roots| Launch {
+                roots,
+                first_launched,
+                other: Arc::new(OtherForm {
+                    launched: !first_launched,
+                    made: std::sync::OnceLock::new(),
+                    asked: std::sync::atomic::AtomicBool::new(false),
+                    root: root.clone(),
+                    root_blob: root_blob.clone(),
+                    ms: stages[0].0.clone(),
+                    ps: stages.get(1).map(|(s, _)| (*s).clone()),
+                    graphics: g.mesh_copy(),
+                    depth_bounds,
+                    static_samplers: !samplers.is_empty(),
+                    shaders: format!("{shaders:?}"),
+                }),
+            });
+            tracing::info!(?shaders, launch_stage = first_launched, stage_room = launch.is_some(), "host mesh pipeline");
+            crate::host::name(&pso, || format!("{shaders:?}"));
+            return Some(HostPipeline {
+                compute: false,
+                mesh: true,
+                pso,
+                root,
+                stages: bound,
+                name: format!("{shaders:?}"),
+                slots: 0,
+                inputs: Vec::new(),
+                rects: false,
+                state: String::new(),
+                launch,
+            });
+        }
+        // (End of the local port of VICTORY_MESH_LAUNCH.)
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -676,7 +978,7 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, None, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -697,6 +999,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                launch: None,
             });
         }
 
@@ -812,6 +1115,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            launch: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -942,15 +1246,46 @@ fn graphics_depth_bounds_pipeline(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
+///
+/// (Local port, 2026-11-28, of Kelvaroq 0041, `VICTORY_MESH_LAUNCH`) `amplification`: the launch
+/// stage of `crate::launch`, as a subobject after the others; `None`: the stream as before the
+/// port (so a pipeline loads from the library with the stream it was stored with).
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
+    amplification: Option<D3D12_SHADER_BYTECODE>,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     depth_bounds: bool,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // (Local port, 2026-11-28, of Kelvaroq 0041, `VICTORY_MESH_LAUNCH`: the stream, with the
+    // stage after its other subobjects if there is one.)
+    fn staged<S>(
+        device: &ID3D12Device,
+        stream: S,
+        amplification: Option<D3D12_SHADER_BYTECODE>,
+        name: &str,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        #[repr(C)]
+        struct WithStage<S> {
+            base: S,
+            amplification: Sub<D3D12_SHADER_BYTECODE>,
+        }
+        match amplification {
+            None => {
+                let mut stream = stream;
+                stream_pipeline(device, &mut stream, name)
+            }
+            Some(code) => {
+                let mut with = WithStage { base: stream, amplification: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, code) };
+                stream_pipeline(device, &mut with, name)
+            }
+        }
+    }
+    // (End of the local port of VICTORY_MESH_LAUNCH.)
     use windows::core::Interface;
     #[repr(C)]
     struct Stream<D> {
@@ -967,7 +1302,7 @@ fn mesh_pipeline(
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
     let build = |depth: Sub<_>| {
-        let mut stream = Stream {
+        let stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
@@ -983,10 +1318,10 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        staged(device, stream, amplification, name)
     };
     if depth_bounds {
-        let mut stream = Stream {
+        let stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
@@ -1002,11 +1337,54 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        staged(device, stream, amplification, name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
 }
+
+// (Local port, 2026-11-28, of Kelvaroq 0041, `VICTORY_MESH_LAUNCH`.)
+/// A mesh pipeline's form with the launch stage (`launched`) or without it, in a run with
+/// [`crate::launch::payload`]: named apart from each other ("mesh launched" with the stage's bytes,
+/// "mesh payload") and from the mesh pipelines of runs without the switch ("mesh triangles"; their
+/// root signatures and mesh shaders differ too), so the library keeps all of them.
+fn mesh_form(
+    device: &ID3D12Device,
+    (root, root_blob): (&ID3D12RootSignature, &[u8]),
+    ms: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    g: &GraphicsState,
+    depth_bounds: bool,
+    launched: bool,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let state = g.describe();
+    if launched {
+        let name = super::library::name(
+            "mesh launched",
+            root_blob,
+            &[&code_bytes(&ms), &code_bytes(&ps), crate::launch::bytes()],
+            &state,
+        );
+        mesh_pipeline(device, root, Some(crate::launch::code()), ms, ps, g, depth_bounds, &name)
+    } else {
+        let name = super::library::name("mesh payload", root_blob, &[&code_bytes(&ms), &code_bytes(&ps)], &state);
+        mesh_pipeline(device, root, None, ms, ps, g, depth_bounds, &name)
+    }
+}
+
+/// The root signature words `params` take: a constant each, two a root descriptor, one a table.
+fn root_words(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            // SAFETY: the union's member of that type.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            _ => 2,
+        })
+        .sum()
+}
+// (End of the local port of VICTORY_MESH_LAUNCH.)
 
 /// The bytes of shader code (none for an absent stage).
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
@@ -1141,9 +1519,9 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
+        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &g, false, &name).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made again");
+        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &g, false, &name).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
@@ -1521,4 +1899,214 @@ mod tests {
         ];
         let _ = offsets(&inputs);
     }
+
+    // (Local port, 2026-11-28, of Kelvaroq 0041, `VICTORY_MESH_LAUNCH`: its test, with our
+    // bounds and the form without the stage.)
+    /// On the host GPU: the launch stage of `crate::launch` (its bytes as Kelvaroq's patch gives
+    /// them) in front of a mesh shader that declares the payload and counts its groups, drawn
+    /// through `crate::launch::record` as `crate::draw` does (the list's own budget): records the
+    /// card reads where they were written, 16 bytes apart; a count the CPU knows; the bound at
+    /// 65,535 groups (a slot of all ones too: run, not emptied, unlike our clamp); y and z bounded
+    /// to 1; a zero record and an empty dimension; and the list's budget, which empties the records
+    /// past it. Then the same mesh shader without the stage ("payload but no amplification
+    /// stage", every form without the stage of a run that may launch), drawn with
+    /// `DispatchMesh`; and one without a payload behind the stage, which is said.
+    #[test]
+    fn mesh_records_are_launched_by_the_amplification_stage() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        if crate::launch::bytes().is_empty() {
+            eprintln!("no launch stage code (VICTORY_MESH_LAUNCH_CODE); skipped");
+            return;
+        }
+        if !host.mesh_shaders() {
+            eprintln!("no host mesh shader support; skipped");
+            return;
+        }
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        const COUNTING: &str = "struct V { float4 p : SV_Position; };
+            struct P { uint unused; };
+            RWByteAddressBuffer groups : register(u0, space0);
+            [outputtopology(\"triangle\")] [numthreads(1, 1, 1)]
+            void main(in payload P pl, out vertices V v[3], out indices uint3 t[1]) {
+                // A triangle of no area: nothing is drawn.
+                SetMeshOutputCounts(3, 1);
+                v[0].p = float4(0, 0, 0, 1);
+                v[1].p = float4(0, 0, 0, 1);
+                v[2].p = float4(0, 0, 0, 1);
+                t[0] = uint3(0, 1, 2);
+                uint was;
+                groups.InterlockedAdd(0, 1, was);
+            }";
+        let dir = tempfile::tempdir().unwrap();
+        let ms = compile(&dxc, dir.path(), COUNTING, "ms_6_6");
+        let mut params = vec![D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
+        }];
+        assert_eq!(root_words(&params), 2);
+        params.extend(crate::launch::params());
+        assert_eq!(root_words(&params), 2 + crate::launch::ROOT_WORDS);
+        let roots = [1, 2, 3];
+        let (root, root_blob) = root_signature(&host.device, &params, &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        let none = D3D12_SHADER_BYTECODE::default();
+        let name = super::super::library::name("launch test", &root_blob, &[&ms, crate::launch::bytes()], &g.describe());
+        let pso = mesh_pipeline(&host.device, &root, Some(crate::launch::code()), code(&ms), none, &g, false, &name)
+            .expect("the mesh pipeline with the launch stage");
+        // The same mesh shader without the stage, as `OtherForm` makes it.
+        let plain_name = super::super::library::name("launch test plain", &root_blob, &[&ms], &g.describe());
+        let plain = mesh_pipeline(&host.device, &root, None, code(&ms), none, &g, false, &plain_name)
+            .expect("a mesh shader with a payload and no amplification stage");
+
+        // The groups one list runs: with `plain`, a `DispatchMesh` of `direct`; else the direct
+        // count first if any, then the records as the title writes them, 16 bytes apart.
+        let run = |pso: &ID3D12PipelineState, direct: Option<u32>, records: &[[u32; 3]], launched: bool| -> u32 {
+            let (buffer, data) = host.shared_buffer(4096).unwrap();
+            for (i, r) in records.iter().enumerate() {
+                // SAFETY: 4,096 mapped bytes; at most 255 records of 16 bytes.
+                unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), data.add(16 * i).cast::<u32>(), 3) };
+            }
+            // SAFETY: a live buffer.
+            let base = unsafe { buffer.GetGPUVirtualAddress() };
+            let groups = host.uav_buffer(256).unwrap();
+            let readback = {
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                let rd = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut out: Option<ID3D12Resource> = None;
+                // SAFETY: a valid read-back buffer description.
+                unsafe {
+                    host.device
+                        .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut out)
+                        .unwrap();
+                }
+                out.unwrap()
+            };
+            let list = host.new_list().unwrap();
+            let list2 = windows::core::Interface::cast::<ID3D12GraphicsCommandList2>(&list.list).unwrap();
+            // SAFETY: an open list and live buffers.
+            unsafe {
+                let at = groups.GetGPUVirtualAddress();
+                list.list.ResourceBarrier(&[crate::host::transition(&groups, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list2.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: 0 }, None);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &groups,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 4.0, Height: 4.0, MaxDepth: 1.0, ..Default::default() }]);
+                list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 4 }]);
+                list.list.SetGraphicsRootSignature(&root);
+                list.list.SetPipelineState(pso);
+                list.list.SetGraphicsRootUnorderedAccessView(0, at);
+            }
+            use crate::launch::{Launch, record};
+            if !launched {
+                let l6 = windows::core::Interface::cast::<ID3D12GraphicsCommandList6>(&list.list).unwrap();
+                // SAFETY: an open list with the pipeline without the stage set.
+                unsafe { l6.DispatchMesh(direct.unwrap_or(0), 1, 1) };
+            } else {
+                if let Some(x) = direct {
+                    assert!(record(&list, roots, Launch::Direct(x)));
+                }
+                for i in 0..records.len() {
+                    assert!(record(&list, roots, Launch::Record(base + 16 * i as u64)));
+                }
+            }
+            // SAFETY: an open list and live buffers.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &groups,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyBufferRegion(&readback, 0, &groups, 0, 4);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &groups,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            if let Some(messages) = host.log_messages() {
+                eprintln!("device messages: {messages}");
+            }
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: `execute` waited for the card; four bytes were copied.
+            unsafe {
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let n = *ptr.cast::<u32>();
+                readback.Unmap(0, None);
+                n
+            }
+        };
+        {
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+            // SAFETY: plain queries.
+            let adapter = unsafe {
+                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                    .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                    .and_then(|a| a.GetDesc1())
+            }
+            .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned());
+            eprintln!("launch stage on {adapter:?}");
+        }
+        let launch = |direct: Option<u32>, records: &[[u32; 3]]| {
+            let groups = run(&pso, direct, records, true);
+            let shown: Vec<_> = records.iter().take(3).collect();
+            eprintln!("  direct {direct:?}, {} records {shown:?}: {groups} mesh groups ran", records.len());
+            groups
+        };
+        assert_eq!(launch(None, &[[5, 1, 1]]), 5, "one record");
+        assert_eq!(launch(Some(3), &[]), 3, "a count the CPU knows");
+        assert_eq!(launch(None, &[[2, 1, 1], [3, 1, 1], [4, 1, 1]]), 9, "records one after the other");
+        assert_eq!(launch(None, &[[70_000, 1, 1], [7, 0, 1]]), 65_535, "bounded; an empty dimension");
+        assert_eq!(launch(None, &[[0, 0, 0]]), 0, "a zero record");
+        assert_eq!(launch(None, &[[0, 1, 1], [9, 1, 0]]), 0, "zero groups in x, an empty z");
+        assert_eq!(launch(None, &[[5, 2, 3]]), 5, "y and z bounded to 1");
+        assert_eq!(launch(None, &[[u32::MAX; 3]]), 65_535, "a slot of all ones: 65,535 groups (our clamp empties it)");
+        assert_eq!(launch(Some(70_000), &[]), 65_535, "a count the CPU knows, bounded");
+        // The list's budget (2^27, a mesh group charged as 128): of twenty records of the most
+        // groups a dispatch runs, sixteen fit and the others run empty (draws' amplification
+        // groups may run in another order than the list's, so which records of unequal costs fit
+        // past the budget is the card's order; the total stays bounded).
+        assert_eq!((1u64 << 27) / (65_535 * 128), 16);
+        let big = vec![[65_535, 1, 1]; 20];
+        assert_eq!(u64::from(launch(None, &big)), 16 * 65_535, "records past the budget");
+        // Without the stage: `DispatchMesh` as before, the payload declared and unused.
+        let groups = run(&plain, Some(5), &[], false);
+        eprintln!("  without the stage (a payload declared), DispatchMesh(5): {groups} mesh groups ran");
+        assert_eq!(groups, 5, "the form without the stage");
+        // A mesh shader without a payload behind the stage: the stage's payload has nothing to meet.
+        let bare = compile(&dxc, dir.path(), MS, "ms_6_5");
+        let bare_name = super::super::library::name("launch test bare", &root_blob, &[&bare, crate::launch::bytes()], &g.describe());
+        match mesh_pipeline(&host.device, &root, Some(crate::launch::code()), code(&bare), none, &g, false, &bare_name) {
+            Ok(_) => eprintln!("a mesh shader without a payload behind the launch stage was TAKEN"),
+            Err(e) => eprintln!("a mesh shader without a payload behind the launch stage is refused: {e}"),
+        }
+        host.log_messages();
+    }
+    // (End of the local port of VICTORY_MESH_LAUNCH.)
 }

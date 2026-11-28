@@ -244,6 +244,12 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // (Local, 2026-11-28, from foxhound/nv 1d3b414) They have run: their
+        // descriptor tables' slots are free again, as in `submit_cut` (which
+        // does this after the same call, for the same reason: the lists are
+        // not detached here, so nothing else gives their fresh tables'
+        // dynamic slots back before the title resets them).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -952,6 +958,18 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            // (Local back-port (2026-11-28) of VICTORY_EARLY_DEPTH (nv 41b4a05): what became of
+            // the console's early depth test in the pixel programs translated so far.)
+            let [given, off, exports] = victory_shader::emit::early_depth_counts();
+            if given + off + exports > 0 {
+                tracing::info!(
+                    given,
+                    off,
+                    exports,
+                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+                );
+            }
+            // (End of the local back-port of VICTORY_EARLY_DEPTH.)
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]

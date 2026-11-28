@@ -216,10 +216,264 @@ has that for the upscaler), the swap chain replaced by the provider's, and
 both present paths made to work with it: weeks, and at this frame rate its
 artifacts and the added frame of delay would show.
 
+## Fourth round (2026-11-28): ports from VIctory-NVIDIA, the mouse, a settings window
+
+The owner's asks: 20-30 fps still, above all in the newer save; a look at
+trustno1-coder/VIctory-NVIDIA ("nv" below; cloned to `D:\LEONIDA\nv`, read
+only); a simple settings window; a mouse that works.
+
+**How nv relates to this tree.** nv stands on foxhound, and foxhound's base
+commit (545f890 in nv's history) has the tree of our base f4b48ad, byte for
+byte. So `git diff 545f890 HEAD -- <file>` in the clone is everything nv
+added, and its 615 later commits could be read one by one (420 of them are
+already in our base by patch id). Building the clone whole was refused by the
+session's permission check, as Op-lite's was: nothing of nv was built or run.
+Ports were made by agents in git worktrees (`D:\LEONIDA\wt\<name>`), each
+against the commits named below, compiled and tested there, and merged with
+`git apply --3way`. Two research reports list everything nv has that this
+tree lacks: `tools\nv-cpu-report.md`, `tools\nv-memory-gpu-report.md`.
+avatarmanz/VIctory-7900XTX is gone from GitHub since (404).
+
+**Measuring.** As before, by flipping a switch every 8 s inside one run
+(`VICTORY_AB`, `tools\ab.ps1`). New: one switch a run, not two. Two switches
+give four phases a cycle and 8 cycles a run, and a switch that did nothing in
+its "on" phases still read 0.96 that way; one switch gives 14-18 cycles and
+ratios that agree to about a hundredth between the stretches of a run.
+
+**The newer save** spawns outside the house this time (a deck at dusk, the
+idle camera cutting between a view of 5,600 draws a frame and one of 11,600).
+A copy of the save data is used for every test (`tools\data-new`), never the
+real one: the title saves on its own during runs.
+
+### What was taken, and what each measured
+
+| What (source) | Switch, default | Measured here |
+|---|---|---|
+| Descriptor tables made only where the program can read them (Op-lite bc264a4; here the analysis runs beside the translator, on a thread of its own, so no shader is translated again for it) | `VICTORY_TABLE_NAMED_ONLY` 0 / 1 / `verify`; launcher: 1 | old route 38-46 % of a new table's slots left unmade, newer save 31-35 % (20,900 new tables and 137,000 slots a frame in its wide view); "slots read that were not made" 0 in every run; frame 5 % shorter in the heavy scene (in a run of two switches) |
+| What shaders write into card copies of write-combined title memory is not fetched back (foxhound 50c15a1, 2f81d0c), only for memory the write watch or the guards cover (not in nv: unwatched memory is sent up whole at every refresh, which would undo it) | `VICTORY_WC_NO_BACK` (off), `VICTORY_WC_NO_BACK_MIN_KB`; launcher: 1 and 1024 | newer save, one switch: 0.970 in all three stretches (14 cycles); "copying back" 8.4 -> 0.6 MB a frame, 14.7 -> 8.5 ms; old route 21 -> 1 MB; the picture's mean brightness the same in on and off phases (`tools\shot-light.ps1`, 23 pictures, 49-52 throughout) |
+| Guarded textures in view memory hashed whole every 64th frame, not every 8th (local) | `VICTORY_TEXTURE_HASH_8` (on = 8); launcher: 0 | old route, one switch: 1.025 with the eighth-frame hash (18 cycles), 1.04 in the steady stretch; 17-45 MB a frame were hashed, "changes the guard did not see" 0 in every log of the 27th and 28th |
+| Read-back buffers of textures copied back kept and used again (local, 2026-11-27, off until now) | `VICTORY_BACK_POOL`; launcher: 1 | newer save, one switch, the play camera held still: 0.974 in every stretch (22 cycles). The profile below had 110 ms of every second in the driver making them at the lists' close and some 70 ms making and freeing their allocations |
+| New host lists left open for the title's reset (foxhound a7b8667; here with a call count so that a reset really is skipped, and closed on the direct execute paths too) | `VICTORY_FRESH_OPEN`, on | 208 lists a frame left open, 207 resets found them so; 0.977 in the heavy scene (two switches a run) |
+| Helper threads woken one a job (8c1fa5d) | `VICTORY_WIDE_WAKE=all` for the old way | not measured alone |
+| Exact texture refreshes read through the kernel before waiting (3cb7b8f) | `VICTORY_EXACT_NO_WAIT`, on | not measured alone |
+| Pipelines with static samplers kept out of the pipeline library (7fa0e95) | `VICTORY_LIBRARY_STATIC_SAMPLERS=1` for the old way | correctness; nv proved the fault on NVIDIA only |
+| Placed views: padding words cleared, view words their kind does not use left out, at most 2^20 entries no resource frees (nv 4eead67, 144aca0, 89fd936, 64d4931), the filler-twin count in diagnostics builds only (5b36758) | `VICTORY_PLACED_NORMAL`, `VICTORY_OWNERLESS_VIEWS`, on | the size line's new fields after 5 minutes: `shapes=50343 views=8461 ownerless=1 freed by the cap total=0`; nv's figures without it: 34.9 million entries and 16.7 GB after 70 minutes |
+| Page numbers given again once the title's 21 bits are reached (108a897; here next-fit, so a freed number is not handed out at once) | `VICTORY_PAGE_REUSE`, on | a long session's matter; not reached in the trials |
+| Raw views kept inside their buffers (aec85ef), dynamic slots back only to their own heap (47747d6), a split submission's table slots (1d3b414), fence waits that see a removed device (e205498), an aliased texture kept while a copy uses it (74d6f24) | `VICTORY_RAW_VIEW_CLAMP`, on; the rest without a switch | no new warnings in any run |
+| Smaller fixes: BC7 rotation (6726920), formats 189-191 (0dd34bd), the minimum level of tiled views (d8b258a), a panic in a pipeline build caught (4f5ae57), the unspill table (a12e0ae), `pending_with` (4902d45), cda2be6, 879558a, 17c07bd, 5ed66db, the upload fallback of e69e39c | none | |
+| The first cut of a parallel compare saturating (foxhound 78e99b9): our own bug, the first part of a 32 MB+ range was never compared | none | |
+| Division fixup: zero operands first (feb90ad) | none | its GPU test fails with the old code (+Inf where 0 is right); the translator's hash changes, so every shader is translated again once |
+| The console's early depth test for pixel programs (41b4a05) | `VICTORY_EARLY_DEPTH=1`, off; its translations are cached apart | not looked at in the game |
+| Mouse and keyboard (nv's GameInput mouse device and scan-code keys; the right-stick emulation is local) | `VICTORY_MOUSE=stick` (default) / `device` / `both` / `off`, `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`, `VICTORY_MOUSE_DEADZONE` (0.24), `VICTORY_MOUSE_CAPTURE`, `VICTORY_PAD_KEYS`, `VICTORY_KEYS_FILE` | injected motion (`tools\mouse-inject.ps1`, `trial.ps1 -Mouse`): the log has "raw mouse input arrives" and "the mouse moves the right stick"; in the newer save the idle camera gave way to the play camera, which turned right and then left with the bursts. nv's history has no run in which the title turned its camera from the mouse device itself, which is why the stick is the default |
+
+Measured and left off (one switch a run, newer save, 13-14 cycles each):
+`VICTORY_HELPERS_RAISED=1` 1.008, `VICTORY_TEXSPK_PASS_MS=8` 1.001,
+`VICTORY_TEXTURE_PASS_TRIMS=1` 0.993, `VICTORY_ALLOW_TEARING=1` 0.999 (the
+system offers tearing here; nothing changes at 12-15 fps); and the opt-in
+switches of the 27th again, which the two-switch runs of that day could not
+have told from nothing: `VICTORY_QUEUE_MARKS` 1.000, `VICTORY_RETIRE_BATCH`
+1.012, `VICTORY_TABLE_MEMO` 0.990, `VICTORY_BUFFER_VIEWS` 0.999,
+`VICTORY_LIST_HOLD` 0.997. The recording workers each on a core of their own
+(`tools\run-alt-new.ps1`, masks `1f00=5540`, flipped every 20 s): 1.013, the
+fourth time a layout of threads over cores gave nothing. `VICTORY_THIN=1`
+with `VICTORY_ALLOCATORS_MOST=1800` (lean, one run): the 5,600-draw view the
+same (15.4-16.7 fps), the 11,600-draw view 10.6-13.2 against 10.6-11.2; a
+list call costs 7.1 us with it against 4.4; left off. Not measured:
+`VICTORY_BUFFERS_AHEAD` (off). `VICTORY_TEXTURE_STAGE_MS=16` with
+`VICTORY_TEXTURE_CATCHUP=0`, nv's launcher values, were not run in the end.
+
+### The numbers
+
+Old route, lean build, launcher settings: median 18.2 in the morning (steady
+24-27, tail 18-19.7); 19.3 with the merged fixes and the hash switch; 21.6
+and 22.0 in two runs with the launcher's three new settings (steady
+28.5-30.8, which is the title's own limit; tail 21-22.4; the submitting thread prepares 23 ms a frame in the
+steady stretch where it prepared 31, and 32 where it prepared 43). Draws a
+frame and draws dropped are the same at the same points of both runs.
+
+Newer save: median 12.3 in the morning; 14.9-15.4 with the three settings
+(15.6-15.9 fps at 5,600 draws, 10.6-11.8 at 11,000-11,600; preparing 52-68 ->
+37-43 ms a frame); 16.2 with the read-back buffers pooled as well (15.8-17.1
+and 11.1-12.0 fps in the two views).
+There the whole processor is busy (600-680 ms of processor time a frame) and
+the title's recording threads are the limit again.
+
+A run of 30 minutes of the newer save with the launcher's settings (lean, the
+camera turned by injected mouse moves every 25 s; `tools\run-soak-new.ps1`,
+log run-20261128-115859.log): the device kept; median 16.9 fps, and 17.0 /
+16.9 / 16.8 by thirds of the run; 1,100 command allocators alive at most;
+memory free 8.1 GB at the start and at the end, commit left 41.5-43 GB; host
+textures 35,000-51,000 (2.9-3.9 GB), 8.1 GB of the card throughout, nothing
+evicted; the placed views' table `views=8054` from the tenth minute on,
+`shapes` 13,600 -> 25,700 (of 4.2 million), `ownerless=1`, nothing freed by
+the cap. The character stays on the deck in it: a session that moves through
+the world streams far more, and only such a session shows the rest.
+
+The merged tree's tests: `victory-hle` 178 passed; `victory-gpu` 386 passed
+and the 3 that fail on the tree as it was (two indirect budget tests, one
+descriptor test); `victory-shader` 288 passed and the 3 DXIL-validator tests
+that fail as before.
+
+### What the newer save's frame is made of now
+
+A profile of the deck scene (`tools\profile-deck.txt`, read with
+`tools\whole.py` into `tools\whole-deck.txt`; binary in `tools\s11`). The
+profiler had died at its first round in three runs of the day: its stack walk
+handed `RtlVirtualUnwind` a function-table entry registered without an image
+base (reads at 0x46f), and then a frame register that did not point into the
+stack (a read at 0x16). `victory-loader\src\crash.rs` `unwind_into` ends the
+walk in both cases now.
+
+Of 6.5 s of processor time a second: the title's own code 26 %, the driver
+9 %, the rest ours. The five recording workers each run 73 % of the time, wait
+16 % for work and 8 % at our locks; half of their time is `State::bind`, nearly
+all of it reached from `execute_indirect`. Making the slots of new tables
+(`build_slots`) is 1.1 s a second: 20,900 new tables and 95,000 slots a frame
+after named-only, about a microsecond a slot, because the title gives every
+draw a table of its own with its constant buffer in it. The heap's mirror is
+0.74 s a second (the pass over picked buffer views 0.23, tables 0.1, the
+heaps' rounds 0.07), the write guards' lock 0.4 s of waiting. Nothing single
+is left on those threads: the next step there is structural (a draw's constant
+buffers bound as root views, so that its table holds what its material holds
+and can be kept from draw to draw), not another switch.
+
+### Would tables without their constant buffers repeat? (measured: less than half)
+
+The structural step named above was measured before anything of it was built.
+`VICTORY_TABLE_SHAPES=1` (diagnostics builds, `draw/shapes.rs`; lines under
+`victory_gpu::draw`) counts, for every new table, whether its records without
+the constant-buffer slots were seen before. Newer save, 15,800-21,300 new
+tables a frame:
+
+- Every new table holds a constant buffer (one 80 %, two 15 %); 94 % of those
+  lie in renderer port 1's memory; all 1,584 pipelines with table constant
+  buffers have room for them as root views (25 root dwords left at the least).
+- Without their constant buffers, 35-37 % of the tables repeat one made
+  earlier in the same list, 38-42 % one of the last 60 frames; counting only
+  the slots the program names, 40-41 % and 45 %. Nearly all repeats are within
+  a list.
+- The rest differ in other per-draw records: 11,000-17,000 structured-buffer
+  and 20,000-28,000 raw-buffer slots a frame, about half of them the same view
+  at another address. A table's own slots at the title's address hold the same
+  records as the last time there in 13-17 % of the cases.
+
+By the design's formula (`tools\root-cbv-design.md`, written with the counter;
+stages, risks and sizes are in it) a hit rate of 0.4 saves about 0.3 s of the
+recording threads' 3.65 s a second: the widest view from 11.5 to about 12.5
+fps, for some 1,000-1,300 lines that change the translator (every shader
+translated and every pipeline made again) and bind root views that the AMD
+driver reads without a bound. Not built. Converting the per-draw buffer views
+at moving addresses as well would raise the rate; nothing here says by how
+much.
+
+### The afternoon and evening of the 28th: what the owner met in play
+
+**The window could not be dragged.** The mouse capture took the cursor at
+every activation, so a click on the title bar shut it into the picture at
+once. It begins with a click in the picture now and ends when the window
+leaves the front or with F8 (`VICTORY_MOUSE_CAPTURE_AT=start`: the old way,
+which `trial.ps1 -Mouse` asks for).
+
+**The driver's frame generation (AFMF) did not find the game.** The process is
+`victory.exe`, not the title's exe; and a framed window is not full screen.
+`tools\fullscreen.ps1` makes the running game's window borderless and the
+size of its monitor (`-Windowed`: back), `play.ps1 -Fullscreen` and the
+settings window do it at every start. Borderless costs nothing (15.1 fps
+median against 15.0 framed, the owner's save). Whether AFMF then engages was
+not seen from here.
+
+**"Running worse after some dozens of minutes."** The standard runs were as
+in the morning (`tools\run-check.ps1`: old route 22.2, the newer save's copy
+15.2), so nothing lasting had changed. The owner's save loads inside the
+house now (7,000-9,000 draws, 12.5-16 fps from a fresh start; it was 10-13 on
+the 27th). In the hour's session itself: memory free 18 GB -> 3-5 GB with a
+"host memory pressure" warning; the card's budget lowered by the system from
+15.6 to about 12.7 GB as the card filled (other programs hold about 2.7 GB,
+the driver's own service 1.5 of them: `tools\vram-watch.ps1`), the layer near
+its line but only 6 texture passes turned away; the placed views' table flat
+at 8,543-8,666 entries for the whole hour, which is the long-session fix seen
+working in real play. The launcher's log now has the frame-rate line, so the
+next such session says when it slowed.
+
+**Magenta palms and a violet shore at night.** Two changes of
+VIctory-NVIDIA's: the pass that refreshes the light probes runs although ray
+tracing is off (`VICTORY_ACTIVATE_RAYS=1`, the launcher's default now; its
+64d4931), and the probes' violet leftovers are dropped before they light
+anything (`ambient.rs`, its 826ba15; `VICTORY_AMBIENT_VIOLET=0` keeps them).
+Three runs with the same camera moves, pictures at the same second
+(`tools\shots\violet-a|b|c-260.png`): as before, the palms' fronds are
+magenta, a violet band lies on the far shore and the door's curtain is
+purple; with the filter the palms are dark and a few coloured dots are left
+on the shore; with both the view is clean. Frame rate the same (15.3 / 15.9 /
+15.9).
+
+**Kelvaroq** (stellarr-studio/kelvaroq, read in `D:\LEONIDA\kelvaroq`; report
+`tools\kelvaroq-report.md`). Its README's "unified memory" layer is not in its
+public patches (0063 reads read-only title memory in place, less than our
+renderer port 1 does; 0062 is our soft views; nothing public removes a table
+a draw). Taken from it:
+
+- `VICTORY_MESH_LAUNCH=1` (its 0041; off): an amplification stage in front of
+  a translated mesh pipeline reads the draw's indirect record on the card, so
+  such a record needs no clamp pass (we clamped about 2,000 in-place records
+  a frame, each alone). Tests on the RX 6900 XT: the groups launched are the
+  record's, a zero record launches none, a record over 65,535 runs 65,535
+  (our clamp runs it empty: to be changed before this could be a default).
+  One switch a run: newer save 0.965 (13 cycles), old route 0.998. The first
+  run with it translates every shader again; in that run the title stopped in
+  its own code (a write to address 0) while frames took half a second. Its
+  stage is 4 KB of compiled shader (`launch.hlsl` through dxc), which the asset
+  policy takes in no form inside the repository: it is read from a file,
+  `VICTORY_MESH_LAUNCH_CODE` or `launch.dxil` beside the program (here
+  `D:\LEONIDA\tools\launch.dxil`, which the launcher names), and without it
+  the switch stays off.
+- `VICTORY_NO_DRAWS=1` (its 0061): nothing is drawn while the title and the
+  layer's services run. The newer save then holds the title's 30 frames a
+  second with 22 ms of every 33 idle: on this processor the title itself is
+  not the limit, the whole of 16 -> 30 is the layer's work for draws and
+  memory.
+- A region copied to another place of the same subresource was dropped
+  (`list.rs`); it goes through a texture of the list's own now.
+
+The card's memory read and written by the processor itself (the owner's
+question: could the title's memory live there?), measured with
+`tools\vramprobe.cpp` on a 256 MB buffer in a GPU upload heap: writes 21 GB/s
+(ordinary memory 18-19), but reads 0.025 GB/s (ordinary 19) and a single
+8-byte read 850 ns (ordinary 10 ns), the same every time for the same place:
+nothing caches it. Memory the title's code reads cannot live there; memory
+it only writes can.
+
+Upstream's pull request 3615 (hot pages followed by batched write-watch
+askings instead of guard faults, 947 lines of `watch.rs`, open, measured in a
+synthetic test only) aims at what is 5 % of each recording thread here and at
+the guards' lock; not taken yet.
+
+### nv's frame generation
+
+nv's README offers FSR 3 frame generation for cards without DLSS; its code
+turns it off without DLSS (`streamline.rs` 387-398: the title stopped at
++0x2219650 with the console's upscaler). The fork that ran it on an AMD card
+is crossducking/RAZDA4A-XEN (`D:\LEONIDA\razda`): it answers the title's FSR
+calls with the PC FidelityFX upscaler and feeds frame generation from that
+call. It needs the title's FSR path, not its TAA. A port plan (about 2,100
+lines, in three steps that can each be tested by a script) is at the end of
+`tools\nv-memory-gpu-report.md`. Not started.
+
+### An accident that did not happen
+
+A test script written by an agent for the settings window dot-sourced
+`settings.ps1`, whose `$script:Root` replaced the test's own `$root`
+(PowerShell's names do not tell case apart) with `D:\LEONIDA`. The script
+then started the real game twice and was one line from
+`Remove-Item $root -Recurse -Force`. It was stopped before that line.
+`settings.ps1` now defines functions only when dot-sourced, and agents' briefs
+forbid recursive deletes and starting the launcher.
+
 ## What changed the numbers
 
 | Change | Effect |
 |---|---|
+| 2026-11-28: `VICTORY_TABLE_NAMED_ONLY=1`, `VICTORY_WC_NO_BACK=1` from 1 MB, `VICTORY_TEXTURE_HASH_8=0` (launcher), new host lists left open, helper threads woken one a job (in the binary) | median of the route 18.2 -> 21.6-22.0, heavy scene 18-19.7 -> 21-22.4, steady stretch 24-27 -> the title's limit of 30; newer save 12.3 -> 16.2 (with `VICTORY_BACK_POOL=1` too). The table under "Fourth round" has each one's own measurement |
 | `shadow.rs` `card_dirty` asks only touched copies (`VICTORY_CARD_TOUCHED=0`: as before) | steady stretch about 15.0 -> 16.9 fps |
 | `VICTORY_ASYNC_SUBMIT=1` (launcher) | steady the same; the busy end of the run 10-12 -> 12.8-15 fps |
 | `VICTORY_LEVELS_ON_DEMAND=0` (launcher; was 1) | streaming stretch 2-9 -> 7-13 fps, card memory 13.7-14.2 -> 11-12 GB, no passes left without room |

@@ -96,6 +96,32 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(env!("VICTORY_TRANSLATOR_PORT_CBV").as_bytes());
         }
         // (End of the local back-port of renderer port 5.)
+        // (Local back-port (2026-11-28) of VICTORY_EARLY_DEPTH (nv 41b4a05): whether pixel
+        // programs keep the console's early depth test. Only when on, so the translations cached
+        // without it keep their key: `VICTORY_TRANSLATOR` is the fingerprint of the translator
+        // without this back-port's blocks (`build.rs`), and with the switch the fingerprint with
+        // them is in the key too.)
+        if victory_shader::emit::early_depth() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test; \
+                 their translations are kept apart from those made without it (each shader is translated again on its first use)"
+            );
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+            bytes.extend_from_slice(env!("VICTORY_TRANSLATOR_EARLY_DEPTH").as_bytes());
+        }
+        // (End of the local back-port of VICTORY_EARLY_DEPTH.)
+        // (Local port (2026-11-28) of Kelvaroq 0041, VICTORY_MESH_LAUNCH: whether mesh shaders
+        // declare the payload of the host's launch stage (`crate::launch::payload`, which tells the
+        // translator). Only when on, so the translations cached without it keep their key:
+        // `VICTORY_TRANSLATOR` is the fingerprint of the translator without this port's blocks
+        // (`build.rs`), and with the switch the fingerprint with them is in the key too.)
+        if crate::launch::payload() {
+            bytes.extend_from_slice(b"VICTORY_MESH_LAUNCH=payload");
+            bytes.push(0);
+            bytes.extend_from_slice(env!("VICTORY_TRANSLATOR_MESH_LAUNCH").as_bytes());
+        }
+        // (End of the local port of VICTORY_MESH_LAUNCH.)
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -126,6 +152,10 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    // (Local port (2026-11-28) of Kelvaroq 0041, VICTORY_MESH_LAUNCH: the translator told whether
+    // mesh shaders declare the payload before anything is translated, with or without a cache.)
+    crate::launch::payload();
+    // (End of the local port of VICTORY_MESH_LAUNCH.)
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
