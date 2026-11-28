@@ -10,7 +10,7 @@ forks were written on.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
-## Where it stands on this PC (2026-11-27)
+## Where it stands on this PC (2026-11-28)
 
 One machine only: Windows 11, Ryzen 7 3700X, 32 GB RAM, Radeon RX 6900 XT
 16 GB (resizable BAR on), Series S profile, ray tracing off, upscaled by the
@@ -19,15 +19,18 @@ with scripted input (a 385 s route that ends in a heavy scene which then stays
 the same); the full account, with every comparison, is in
 [docs/local-6900xt.md](docs/local-6900xt.md).
 
-| | 2026-11-26 | 2026-11-27 | 2026-11-27, evening (one run) |
-|---|---|---|---|
-| Steady stretch in the world | 16.5-18.5 fps | 22.4-23.5 fps | 24-26 fps |
-| Heavy scene (3,550 draws and 38 submissions a frame) | 10-13 fps | 17-18.3 fps | 18.1-18.9 fps |
-| While the title streams | 7-13 fps | 12-19 fps, with a dip of 10-15 s at 7-11 | not read again |
-| Median of the whole route | about 12 fps | 17.2-17.9 fps | 18.5 fps |
-| Memory | 28-30 GB private | 25 GB private (a page file of 48-64 GB is needed with 32 GB of RAM), 12 GB of the card's | the same; the card's share is now logged every 30 s |
+| | 2026-11-26 | 2026-11-27 | 2026-11-27, evening (one run) | 2026-11-28 |
+|---|---|---|---|---|
+| Steady stretch in the world | 16.5-18.5 fps | 22.4-23.5 fps | 24-26 fps | 29-30 fps (the title's own limit of 30) |
+| Heavy scene (3,550 draws and 38 submissions a frame) | 10-13 fps | 17-18.3 fps | 18.1-18.9 fps | 21-22.4 fps |
+| While the title streams | 7-13 fps | 12-19 fps, with a dip of 10-15 s at 7-11 | not read again | 15-23 fps, with a dip of 10 s at 7-9 |
+| Median of the whole route | about 12 fps | 17.2-17.9 fps | 18.5 fps | 21.6 and 22.0 fps in two runs (18.2 the same morning, before the day's changes) |
+| The newer save: outside a house at dusk, 5,600 draws a frame / 11,600 in its widest view | | | 12.5-13 / 8.4-9.6 fps (the morning of the 28th) | 15.8-17.1 / 11.1-12.0 fps (median of a run 16.2, against 12.3) |
+| Memory | 28-30 GB private | 25 GB private (a page file of 48-64 GB is needed with 32 GB of RAM), 12 GB of the card's | the same; the card's share is now logged every 30 s | the same; a table that grew without end in long sessions is bounded |
 
-The aim was a median of 20; it is met in the steady stretch only. A run of
+The aim was a median of 20 on the route: met on the 28th (see "The 28th"
+below). The newer save's scenes draw two to three times as much and are not
+there. A run of
 30 minutes with the launcher's settings kept the device (17.4 fps median); it
 stayed on the route and did not go through the open world. A play session of
 39 minutes that did go through it kept the device too and reached a second
@@ -106,10 +109,90 @@ tests. The driver installed here (26.11.2) has the component
 (`amdxcffx64.dll`). Whether the SDK then offers FSR 4 to this card under this
 layer was not tried.
 
+### The 28th: ports from VIctory-NVIDIA, the mouse, a settings window
+
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+stands on foxhound, which was taken from the same cool_fox commit as this
+tree, so its changes could be read as a plain difference and brought over
+piece by piece (it was not built or run here). Each piece has a switch and was
+measured by turning it on and off every 8 s inside one run. The notes have
+the whole list under "Fourth round".
+
+- **Speed** (the last column above): descriptor tables made only where a
+  shader can read them (`VICTORY_TABLE_NAMED_ONLY=1`, after
+  Op-lite/victory-scarlett: 31-46 % of the slots a frame are no longer made,
+  and its check mode found no slot read that was not made), what shaders write
+  into large write-combined buffers left on the card
+  (`VICTORY_WC_NO_BACK=1`: 3-4 %, the picture's brightness unchanged between
+  the on and off phases), and whole-texture hashes every 64th frame instead of
+  every 8th (`VICTORY_TEXTURE_HASH_8=0`: 2.5-4 %; they found nothing the write
+  guards had not seen in any run), and the read-back buffers of textures copied
+  back kept instead of made and destroyed by every list (`VICTORY_BACK_POOL=1`:
+  2.6 %).
+- **Long sessions.** The table of placed views filled in about half an hour
+  (the title leaves padding words of its descriptions unwritten, so equal
+  views looked different) and then every view became a permanent entry: memory
+  grew for as long as the session ran. The words are cleared now and entries no
+  resource frees are capped. Also taken: page numbers given out again before
+  they pass the title's 21 bits, raw buffer views kept inside their buffers,
+  dynamic descriptor slots given back only to the heap they came from, a
+  texture kept alive while a copy uses it, fence waits that notice a removed
+  device, and a compare of shader writes that skipped the first part of large
+  buffers (a bug of this tree's own).
+- **Shaders.** A division that gave infinity where the console gives zero
+  (the first run after this translates every shader again, once), and the
+  console's early depth test for pixel programs (`VICTORY_EARLY_DEPTH=1`, off).
+- **Mouse and keyboard.** The mouse is the pad's right stick
+  (`VICTORY_MOUSE=stick`, the default): raw input, so it does not stop at the
+  window's edge; left and right buttons are the triggers, the middle one the
+  stick's click, the wheel the d-pad's left and right; F8 frees or captures
+  the cursor. `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`,
+  `VICTORY_MOUSE_DEADZONE` tune it; `VICTORY_PAD_KEYS` rebinds keys (Space is
+  X, left Shift A, left Ctrl the left stick's click, R is B, G is Y, beside
+  the keys the fork had). Letter keys count by their place on the keyboard,
+  not their letter. Checked with injected motion: the camera turned both ways.
+  Nobody has played with it yet, so sensitivity and dead zone are guesses.
+- **A settings window**: `Settings.cmd` beside the launcher (`local\settings.ps1`).
+  It saves `victory-settings.json`, which `play.ps1` applies; measurements
+  (`trial.ps1`) pass `-NoSaved`.
+
+A run of 30 minutes of the newer save on these settings, the camera turned by
+injected mouse moves, kept the device at 16.9 fps (17.0 / 16.9 / 16.8 by
+thirds), with memory and the card's use level and the placed views' table at
+8,054 entries from the tenth minute on. It stays in one place; a session
+through the world is still to be played.
+
+- **Night light.** Palms and trees were magenta at night and the far shore
+  had a violet band: the light probes' refresh pass was left out and their
+  leftovers lit the picture. It runs now (`VICTORY_ACTIVATE_RAYS=1`) and the
+  leftovers are dropped (after VIctory-NVIDIA 64d4931 and 826ba15); no change
+  of frame rate.
+- **The window.** The mouse is taken by a click in the picture, not when the
+  window comes forward, so the title bar can be used; `-Fullscreen` (or the
+  settings window) makes the window borderless and monitor-sized, which the
+  AMD driver's frame generation wants. The process to name in the driver's
+  software is `victory.exe`.
+- **From stellarr-studio/kelvaroq**: a mesh draw's indirect record read by an
+  amplification stage on the card instead of a clamp pass of ours
+  (`VICTORY_MESH_LAUNCH=1`, off: 3.5 % in the newer save, nothing on the
+  route), and `VICTORY_NO_DRAWS=1`, which draws nothing: the newer save then
+  holds the title's 30 frames a second with two thirds of the frame idle, so
+  on this processor the missing frames are all the layer's.
+
+Measured without gain here and left off: a time cap for the texture pass
+(`VICTORY_TEXSPK_PASS_MS`), its per-slot trims, helper threads at the
+submitting thread's priority (`VICTORY_HELPERS_RAISED`), tearing presents
+(`VICTORY_ALLOW_TEARING`), 64 KiB buffers made ahead (`VICTORY_BUFFERS_AHEAD`,
+not measured); and again, one switch a run, the opt-in table switches of the
+27th, a thread layout over the cores, and `VICTORY_THIN=1` (a little faster
+in the widest view only). That fork's FSR 3 frame generation does not run without DLSS
+(its own code turns it off), so it was not a candidate.
+
 ### What moved the numbers here
 
 | Change | Effect |
 |---|---|
+| 2026-11-28: `VICTORY_TABLE_NAMED_ONLY=1`, `VICTORY_WC_NO_BACK=1` (from 1 MB), `VICTORY_TEXTURE_HASH_8=0`, new host lists left open, helper threads woken one a job | median of the route 18.2 to 21.6-22.0 fps, heavy scene 18-19.7 to 21-22.4, steady stretch at the title's limit of 30; the newer save 12.3 to 16.2 with the pooled read-back buffers as well |
 | `card_dirty` asks only the copies touched since it last asked (`VICTORY_CARD_TOUCHED=0`: as before) | steady stretch about 15.0 to 16.9 fps |
 | `VICTORY_ASYNC_SUBMIT=1` | the busy end of the test 10-12 to 12.8-15 fps |
 | `VICTORY_LEVELS_ON_DEMAND=0` on a 16 GB card | streaming stretch 2-9 to 7-13 fps; card memory 13.7-14.2 to 11-12 GB |
@@ -174,8 +257,11 @@ $env:RUSTFLAGS='-Ctarget-cpu=znver2'
 cargo build --locked --profile lean -p victory                           # what the launcher runs
 cargo build --locked --profile zen2 -p victory --features diagnostics    # for measuring (-Build zen2)
 copy local\play.ps1 ..         # the launcher runs from the folder above
+copy local\settings.ps1 ..; copy local\Settings.cmd ..; copy local\Play.cmd ..
 ..\play.ps1                    # Series S, the measured settings
-..\play.ps1 -Plain             # without the additions of 2026-11-27
+..\Settings.cmd                # a window for the choices below; Play.cmd runs with what it saved
+..\play.ps1 -Plain             # without the additions of 2026-11-27 and 28
+..\play.ps1 -More @{VICTORY_MOUSE='off'}     # no mouse look (F8 frees the cursor while playing)
 ..\play.ps1 -RayTracing        # the title's ray-traced indirect light (10.2 against 12.0 fps in the house)
 ..\play.ps1 -More @{VICTORY_UPSCALER='7'}    # the console build of FSR back (faulty in motion)
 ```
