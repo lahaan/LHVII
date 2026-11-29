@@ -30,18 +30,23 @@ the same); the full account, with every comparison, is in
 
 The aim was a median of 20 on the route: met on the 28th (see "The 28th"
 below). The newer save's scenes draw two to three times as much and are not
-there. A run of
-30 minutes with the launcher's settings kept the device (17.4 fps median); it
-stayed on the route and did not go through the open world. A play session of
-39 minutes that did go through it kept the device too and reached a second
-save, in a house: 10-13 fps there, with the whole processor busy.
+there: about 16 fps outside the house, 12.5-16 inside it, 11-12 in its widest
+view.
 
-What sets the frame now: no longer the card and no longer one thread. The
-processor is the limit: about seven of its eight cores are busy in the heavy
-scene. The title's five recording threads spend over half their time in the
-layer's list calls, and while the world streams in the sixteen DirectStorage
-workers alone run five cores' worth of decompression that the console does in
-hardware.
+Sessions: a scripted run of 30 minutes of the newer save, the camera turned
+by injected mouse moves, kept the device at 16.9 fps, the same in each third.
+The owner played two sessions of about an hour on the 28th; the second ended
+after 24 minutes in a crash in the title's own code (see "Known faults").
+
+What sets the frame now: the processor, and of its time the layer's share,
+not the title's. With `VICTORY_NO_DRAWS=1` (nothing drawn, everything else
+running) the newer save holds the title's own 30 frames a second with 22 ms
+of every 33 idle. With drawing, the title's five recording threads spend half
+their time in the layer's binding of draws (`State::bind`): the title gives
+every draw a descriptor table of its own, about 20,900 new ones a frame in the
+widest view, and each is made again in the host's heap. The card is 30-55 %
+busy. While the world streams, the sixteen DirectStorage workers also run five
+cores' worth of decompression that the console does in hardware.
 
 ### The device loss
 
@@ -155,13 +160,6 @@ the whole list under "Fourth round".
 - **A settings window**: `Settings.cmd` beside the launcher (`local\settings.ps1`).
   It saves `victory-settings.json`, which `play.ps1` applies; measurements
   (`trial.ps1`) pass `-NoSaved`.
-
-A run of 30 minutes of the newer save on these settings, the camera turned by
-injected mouse moves, kept the device at 16.9 fps (17.0 / 16.9 / 16.8 by
-thirds), with memory and the card's use level and the placed views' table at
-8,054 entries from the tenth minute on. It stays in one place; a session
-through the world is still to be played.
-
 - **Night light.** Palms and trees were magenta at night and the far shore
   had a violet band: the light probes' refresh pass was left out and their
   leftovers lit the picture. It runs now (`VICTORY_ACTIVATE_RAYS=1`) and the
@@ -170,14 +168,15 @@ through the world is still to be played.
 - **The window.** The mouse is taken by a click in the picture, not when the
   window comes forward, so the title bar can be used; `-Fullscreen` (or the
   settings window) makes the window borderless and monitor-sized, which the
-  AMD driver's frame generation wants. The process to name in the driver's
-  software is `victory.exe`.
+  AMD driver's frame generation (AFMF) wants. The process to name in AMD
+  Software is `victory.exe` (`cool_fox-main\target\lean`), not the title's
+  exe, which never runs as a process of its own.
 - **From stellarr-studio/kelvaroq**: a mesh draw's indirect record read by an
   amplification stage on the card instead of a clamp pass of ours
   (`VICTORY_MESH_LAUNCH=1`, off: 3.5 % in the newer save, nothing on the
-  route), and `VICTORY_NO_DRAWS=1`, which draws nothing: the newer save then
-  holds the title's 30 frames a second with two thirds of the frame idle, so
-  on this processor the missing frames are all the layer's.
+  route; its compiled stage is not in the repository, see "Running it
+  here"), `VICTORY_NO_DRAWS=1`, which draws nothing (see above), and a region
+  copied within one texture, which was dropped.
 
 Measured without gain here and left off: a time cap for the texture pass
 (`VICTORY_TEXSPK_PASS_MS`), its per-slot trims, helper threads at the
@@ -187,6 +186,40 @@ not measured); and again, one switch a run, the opt-in table switches of the
 27th, a thread layout over the cores, and `VICTORY_THIN=1` (a little faster
 in the widest view only). That fork's FSR 3 frame generation does not run without DLSS
 (its own code turns it off), so it was not a candidate.
+
+**In play.** The owner's sessions of the 28th, read from their logs:
+
+- *Slower with time.* In an hour the PC's free memory fell from 18 GB to
+  3-5 GB ("host memory pressure" in the log), and the system lowered the
+  card's budget for the game from 15.6 to about 12.7 GB as the card filled;
+  other programs held 2.7 GB of it, the driver's own service 1.5 GB. A restart
+  of the game gives it back; fewer programs beside it (chat, launchers,
+  lighting software) leave more. The table of placed views stayed at
+  8,500-8,700 entries for the whole hour: the long-session fix holds in play.
+- *Slower in the house.* The save loads inside it now (7,000-9,000 draws):
+  12.5-16 fps from a fresh start. Nothing had worn out: the standard runs gave
+  the morning's numbers, and borderless full screen costs nothing.
+- The scripted 30 minutes above stay in one place; a long session through
+  the world is still the real test.
+
+### Where more could come from
+
+- **Tables made once.** With a draw's constant buffers bound as root views
+  instead of table entries, its table would hold only what its material holds
+  and could be kept. A count in the game (`VICTORY_TABLE_SHAPES=1`, diagnostics
+  builds) found that without them 35-45 % of the tables repeat; the rest
+  differ in per-draw buffers at moving addresses. Reckoned from that, about
+  one frame a second in the widest view, for a change of the translator. Not
+  built.
+- **The title's memory in the card's.** The processor's own reads of the
+  card's memory (resizable BAR, a GPU upload heap) were measured here at
+  850 ns each and never cached, against 10 ns for ordinary memory; its writes
+  are as fast as ordinary memory's. So only memory the title writes and never
+  reads can live there as it is; the rest needs pages that move to whichever
+  side uses them, which is a rebuild of the layer's core. stellarr-studio/kelvaroq
+  describes such a layer; it is not in its public patches.
+- **Frame generation** fed by the title's FSR call, as crossducking/RAZDA4A-XEN
+  does on AMD: about 2,100 lines, and it needs the title's FSR path, not its TAA.
 
 ### What moved the numbers here
 
@@ -230,24 +263,34 @@ Known faults and loose ends:
   has not been seen in an indoor turn yet, and after a cut from a bright place
   to a dark one it leaves the dark one too bright for some seconds. `0` in
   `-More` turns it off.
-- `VICTORY_EVICT` (textures taken off a full card) was tested with a lowered
-  budget only. What the layer knows of a texture's use is weak where shaders
-  pick textures by index, so a texture in use can be taken and be missing
-  until it is brought back (then it is spared for half an hour). The `sizes:`
-  lines of a long session's log will show how it does at the real limit.
+- **A crash in the title's own code** (`+0x1884fb`, a read of address 0), 24
+  minutes into a play session of the 28th, at 11 fps in a view of 9,000 draws:
+  the title took a command allocator out of a pool of its own and found an
+  empty slot. Never seen at that place before; memory was not short; the last
+  autosave was a minute old. Whether a change of the 28th has a part in it is
+  not known. If it comes back, `play.ps1 -Plain` (the settings window's safe
+  mode) tells.
+- `VICTORY_EVICT` (textures taken off a full card) has not acted yet: in an
+  hour's session the card stayed just under its line while the system lowered
+  the budget, and textures waited at the line instead. What the layer knows of
+  a texture's use is weak where shaders pick textures by index, so a texture in
+  use could be taken and be missing until it is brought back.
 - 1.1 GB of the card holds second copies of memory the title describes in two
   ways; one texture with a view per description would give it back. Not done.
-
-- The first run with renderer port 5 translates every shader again: half a
-  minute at 2 fps once the world loads, once.
+- The first run of a new build translates every shader again: half a minute at
+  2 fps once the world loads. During such a run with `VICTORY_MESH_LAUNCH=1`
+  the title stopped in its own code (a write to address 0); the runs after it
+  were clean.
+- With `VICTORY_MESH_LAUNCH=1` a mesh record over 65,535 groups (a slot the
+  title never filled) runs 65,535 groups, where the clamp runs it empty.
 - Soft views and renderer port 6 were made to compile together and not looked
   at beyond that: do not turn both on.
 - A review of renderer port 5 did not get through its binding of root constant
-  buffers; if the picture is wrong, `play.ps1 -Plain` takes the day's additions
-  out.
-- The sampling profiler (`VICTORY_PROFILE`) crashes a run now and then; one run
-  in about ten died in `amdxc64.dll` under `HostHeap::copy_to` on the 26th (not
-  seen in some 60 runs on the 27th).
+  buffers; if the picture is wrong, `play.ps1 -Plain` takes the additions out.
+- The sampling profiler (`VICTORY_PROFILE`) no longer dies at its first round
+  (its stack walk now stops at two kinds of frame it could not follow). One run
+  in about ten died in `amdxc64.dll` under `HostHeap::copy_to` on the 26th; not
+  seen since.
 - The title does not end when its window is closed.
 
 ### Running it here
@@ -261,20 +304,32 @@ copy local\settings.ps1 ..; copy local\Settings.cmd ..; copy local\Play.cmd ..
 ..\play.ps1                    # Series S, the measured settings
 ..\Settings.cmd                # a window for the choices below; Play.cmd runs with what it saved
 ..\play.ps1 -Plain             # without the additions of 2026-11-27 and 28
+..\play.ps1 -Fullscreen        # borderless and monitor-sized (for AFMF); ..\tools\fullscreen.ps1 does it to a running game
 ..\play.ps1 -More @{VICTORY_MOUSE='off'}     # no mouse look (F8 frees the cursor while playing)
 ..\play.ps1 -RayTracing        # the title's ray-traced indirect light (10.2 against 12.0 fps in the house)
 ..\play.ps1 -More @{VICTORY_UPSCALER='7'}    # the console build of FSR back (faulty in motion)
+..\play.ps1 -More @{VICTORY_NO_DRAWS='1'}    # nothing drawn: what the title's own code and the layer's services cost
 ```
 
+`VICTORY_MESH_LAUNCH=1` needs its stage's code, which the repository does not
+hold (no compiled bytes are taken in): `crates\victory-gpu\src\launch.hlsl`
+compiled with `dxc -T as_6_6 -E main -Fo launch.dxil launch.hlsl`, kept as
+`launch.dxil` beside `victory.exe` or named by `VICTORY_MESH_LAUNCH_CODE`. The
+launcher names `tools\launch.dxil` when it is there. Without it the switch
+stays off.
+
 Each run's log (`%LOCALAPPDATA%\victory\logs\run-*.log`, the newest ten kept)
-has a line `victory_gpu::residency: sizes: ...` every 30 s: the card's use against the line where new textures
-start to wait, and what was taken off the card.
+has a line `victory_gpu::residency: sizes: ...` every 30 s (the card's use
+against the line where new textures start to wait, the PC's free memory, the
+placed views' table) and, since the 28th, the frame rate every 5 s, so a play
+session's log says when it slowed and why.
 
 The launcher looks beside itself for this checkout as `cool_fox-main` and for
 the dump as `victory` (here both are in `D:\LEONIDA`). `local\tools` holds the
 scripts the measurements were made with (`trial.ps1` for one unattended run,
-`queue.ps1` for a list of them, `ab.ps1` and `fps.ps1` to read the logs); they
-expect that layout too.
+`queue.ps1` for a list of them, `ab.ps1` and `fps.ps1` to read the logs,
+`run-check.ps1` for the standard runs, `vram-watch.ps1` for who holds the
+card's memory, `fullscreen.ps1`); they expect that layout too.
 
 Everything below is the README of the fork this is built on, as it was.
 

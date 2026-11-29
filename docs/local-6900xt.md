@@ -564,8 +564,22 @@ forbid recursive deletes and starting the launcher.
 
 - One run in about ten died with an access violation in `amdxc64.dll` under
   `HostHeap::copy_to` (2026-11-26; not seen on the 27th in some 60 runs).
-- `VICTORY_PROFILE` crashes a run now and then (an access violation in
-  ntdll under the profiler's unwinder, seconds after "the profile begins").
+- `VICTORY_PROFILE` crashed runs at its first round (an access violation in
+  ntdll's `RtlVirtualUnwind` under the profiler's stack walk): a function
+  table entry registered without an image base, then a frame register that
+  did not point into the stack. `crash.rs` `unwind_into` stops at both since
+  2026-11-28; a whole profile was taken after that.
+- A crash in the title's own code, 24 minutes into the owner's session of
+  2026-11-28 evening (run-20261128-190610.log): an access violation at
+  `+0x1884fb`, a read of address 0. The title takes a command allocator out
+  of a pool of its own (a lock-free list at a global, `+0x75df220`/`228`,
+  48 bytes an entry, the allocator's pointer first) and calls its slot 0x48;
+  the entry it took held none. At 11 fps in a view of about 9,000 draws and 65
+  submissions a frame; 5.6 GB free, the card under its line, nothing unusual
+  in the log before it. Never seen at that place before (crashes.log back to
+  the 26th). Not known whether a change of the 28th has a part in it; the
+  owner had played an hour on most of them before without it. If it comes
+  back: the same place, and how long into a session, and then `-Plain`.
 - Soft views with renderer port 6 on (`VICTORY_PORT_GUARD=1`) were made to
   compile together and not looked at beyond that: do not turn both on.
 - Renderer port 5 (`VICTORY_PORT_CBV=1`) translates every shader again in
