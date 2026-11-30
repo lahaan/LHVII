@@ -36,8 +36,15 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+// (Local port, 2026-11-29, of RAZDA4A-XEN 76b5813: host libraries recording
+// into the title's lists, the PC FidelityFX upscaler behind
+// `VICTORY_FSR_PC=1`, and its frame generation, `VICTORY_FIDELITYFX_FRAMEGEN=1`.)
+#[cfg(windows)]
+pub mod external;
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -114,6 +121,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::free_spares;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

@@ -58,11 +58,19 @@ impl Drop for Live {
 /// How many allocators may live before host lists that have run are let go
 /// instead of kept (`VICTORY_ALLOCATORS_MOST`; 1,500: the title makes some
 /// 630 lists at its start, and what is not counted here, the queues' own
-/// lists and the copies' and checks', is a few dozen).
+/// lists and the copies' and checks', is a few dozen). (Local, 2026-11-29)
+/// 1,300 with frame generation asked for (`crate::framegen::asked`): AMD's
+/// proxy swap chain makes queues, lists and allocators of its own, which are
+/// not counted here but count for the driver.
 pub(crate) fn most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_ALLOCATORS_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1500).clamp(256, DRIVERS_MOST - 100)
+        let default = if crate::framegen::asked() { 1300 } else { 1500 };
+        std::env::var("VICTORY_ALLOCATORS_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
+            .clamp(256, DRIVERS_MOST - 100)
     })
 }
 

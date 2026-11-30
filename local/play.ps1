@@ -50,6 +50,15 @@ param(
     # the AMD driver's frame generation (AFMF) wants; a framed window is not full screen to it. The process to add in
     # the driver's software is victory.exe (cool_fox-main\target\lean), not the title's exe.
     [switch]$Fullscreen,
+    # The title's FSR calls served by AMD's PC FidelityFX upscaler (FSR 4.1.2 on this card) instead of its TAA: no dark
+    # grid in motion, unlike the console FSR build, and no slower than TAA here. Needs AMD's DLLs in
+    # D:\LEONIDA\fidelityfx (from AMD's GitHub, FidelityFX SDK v2.4.0 signedbin; loaded only with AMD's signature).
+    [switch]$FsrPc,
+    # And FSR 3 frame generation on its frames (implies -FsrPc): about twice the frames shown. Turn the driver's AFMF off.
+    [switch]$FrameGen,
+    # Frames begin at most this many times a second (VICTORY_FPS_CAP; 0: the title's own 30). For a frame generator
+    # outside the game (Lossless Scaling, the driver's), which needs an even rate: a cap a little under what a place gives.
+    [double]$FpsCap = 0,
     # Leaves out the choices saved by settings.ps1 (victory-settings.json): tools\trial.ps1 passes it, so a
     # measurement never takes them.
     [switch]$NoSaved,
@@ -70,7 +79,8 @@ if (-not $NoSaved) {
             # parameter = its name in the file, and its value when not given (a choice at it is not named in the line)
             $choices = [ordered]@{ Console = 'console', 'series-s'; WindowMax = 'windowMax', ''; Build = 'build', 'lean'
                                    RayTracing = 'rayTracing', $false; PinSubmit = 'pinSubmit', $false; Plain = 'plain', $false
-                                   Fullscreen = 'fullscreen', $false }
+                                   Fullscreen = 'fullscreen', $false; FpsCap = 'fpsCap', 0
+                                   FsrPc = 'fsrPc', $false; FrameGen = 'frameGen', $false }
             foreach ($p in $choices.Keys) {
                 $v = $saved.($choices[$p][0])
                 if ($null -eq $v) { continue }
@@ -158,6 +168,23 @@ $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_PORT_JOURNAL = '1'; $setting
 # VICTORY_PORT_DESCRIPTORS=1, VICTORY_OUTPUT=2560x1440 on Series S (the title stops at its start); VICTORY_PORT_GUARD=1
 # gave 2 % in one run's flips and is still not reviewed together with soft views.
 if ($Console -eq 'series-s') { $settings.VICTORY_UPSCALER = '6' }
+# -FsrPc / -FrameGen (2026-11-29): the title's FSR path, its calls served by AMD's PC SDK (after
+# crossducking/RAZDA4A-XEN). Measured on the newer save: rendered rate the same as TAA with the upscaler alone (13.6 against
+# 13.4), and with frame generation twice the frames shown (12-13 rendered, 24-26 shown).
+$fidelityfx = Join-Path $PSScriptRoot 'fidelityfx'
+if ($FsrPc -or $FrameGen) {
+    if (Test-Path (Join-Path $fidelityfx 'amd_fidelityfx_upscaler_dx12.dll')) {
+        $settings.VICTORY_UPSCALER = '7'; $settings.VICTORY_FSR_PC = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fidelityfx
+        # (Not VICTORY_TEXTURE_ROOM_PERCENT=86 any more, 2026-11-29: in the owner's first session with it the system's
+        # budget fell to 14.3 GB, the line at 86 % came 7 MB under what the card held, and taking textures off the card
+        # then blacked out textures in use. At the usual 90 % that session stays under the line.)
+        # VICTORY_FRAMEGEN_AHEAD=1 (2026-11-30): its presents are sent ahead like plain ones. Waited for, each cost 4.7 ms
+        # on the old route: rendered median 19.8 with the wait, 21.4 sent ahead (22.4 without frame generation).
+        if ($FrameGen) { $settings.VICTORY_FIDELITYFX_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_AHEAD = '1' }
+    } else {
+        Write-Host "No AMD FidelityFX DLLs in ${fidelityfx}: -FsrPc and -FrameGen left out (the title's TAA instead)." -ForegroundColor Yellow
+    }
+}
 # Added 2026-11-28 (fourth round; ports from trustno1-coder/VIctory-NVIDIA and Op-lite, each measured on this PC by
 # flipping it every 8 s inside one run; -Plain turns them off):
 # - VICTORY_TABLE_NAMED_ONLY=1: a draw's descriptor table gets only the slots its shaders can read (31-46 % of the
@@ -187,10 +214,17 @@ $settings.VICTORY_TEXTURE_HASH_8 = '0'; $settings.VICTORY_BACK_POOL = '1'
 #   without, tools\shots\violet-a/b/c-260.png). No change of frame rate. With it the binary also drops the probes'
 #   violet leftovers before they light anything (VICTORY_AMBIENT_VIOLET=0: keeps them).
 $settings.VICTORY_ACTIVATE_RAYS = '1'
-# The code of the mesh launch's stage (VICTORY_MESH_LAUNCH=1, off: 3.5 % in the newer save, nothing on the old route)
-# is a file outside the checkout, as the repository takes no compiled bytes: named here when it is there.
+# - VICTORY_MESH_LAUNCH=1 (2026-11-29): a mesh draw's indirect record read by an amplification stage on the card,
+#   not clamped by a pass of ours first (after stellarr-studio/kelvaroq). Switched every 8 s, one switch a run: frames
+#   1.4-3.5 % shorter in five runs (0.965, 0.972, 0.986 newer save; 0.986, 0.998 old route). Its compiled stage is a
+#   file outside the checkout (the repository takes no compiled bytes), so it is on only when that file is there.
+#   The first run with it translates every shader again.
+# - VICTORY_UPLOAD_POOL=1 (2026-11-30, after VIctory-NVIDIA 924911fb): a list's copy sources are taken from a pool, not
+#   made one per copy (9,000 buffers made in 6 minutes became 134). Switched every 8 s: frames 2.5 % shorter on the
+#   newer save (0.975, 21 cycles), 4 % in the old route's heavy scene (0.959, 13 cycles).
+$settings.VICTORY_UPLOAD_POOL = '1'
 $launchCode = Join-Path $PSScriptRoot 'tools\launch.dxil'
-if (Test-Path $launchCode) { $settings.VICTORY_MESH_LAUNCH_CODE = $launchCode }
+if (Test-Path $launchCode) { $settings.VICTORY_MESH_LAUNCH_CODE = $launchCode; $settings.VICTORY_MESH_LAUNCH = '1' }
 if ($Fast -and -not $Safe) {
     $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
@@ -202,13 +236,14 @@ if ($Plain) {
     foreach ($k in 'EVICT', 'ORPHAN_WATCH', 'REQUEUE_SWEEP', 'ADMIT_RESIDENT', 'REMAP_RESCAN', 'DUE_TURNS') { $settings["VICTORY_$k"] = '0' }
     foreach ($k in 'KEEP_QUICK', 'TWIN_LOOK', 'COPY_BATCH', 'VIEWS_SHARDED', 'BACK_NO_WAIT', 'FOUND_LOOSE') { $settings["VICTORY_$k"] = '0' }
     # (the fourth round's)
-    foreach ($k in 'TABLE_NAMED_ONLY', 'WC_NO_BACK', 'WC_NO_BACK_MIN_KB', 'TEXTURE_HASH_8', 'BACK_POOL', 'ACTIVATE_RAYS') { $settings.Remove("VICTORY_$k") }
+    foreach ($k in 'TABLE_NAMED_ONLY', 'WC_NO_BACK', 'WC_NO_BACK_MIN_KB', 'TEXTURE_HASH_8', 'BACK_POOL', 'ACTIVATE_RAYS', 'MESH_LAUNCH', 'UPLOAD_POOL') { $settings.Remove("VICTORY_$k") }
     $settings.VICTORY_AMBIENT_VIOLET = '0'
     foreach ($k in 'PLACED_NORMAL', 'OWNERLESS_VIEWS', 'PAGE_REUSE', 'RAW_VIEW_CLAMP', 'FRESH_OPEN', 'EXACT_NO_WAIT') { $settings["VICTORY_$k"] = '0' }
     $settings.VICTORY_WIDE_WAKE = 'all'; $settings.VICTORY_LIBRARY_STATIC_SAMPLERS = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($WindowMax) { $settings.VICTORY_WINDOW_MAX = $WindowMax }
+if ($FpsCap -gt 0) { $settings.VICTORY_FPS_CAP = $FpsCap.ToString([System.Globalization.CultureInfo]::InvariantCulture) }
 # The saved switches (read at the top): after the defaults (a saved VICTORY_UPSCALER goes over the Series S line's), before -More.
 foreach ($k in $savedSwitches.Keys) { if ($savedSwitches[$k] -eq '') { $settings.Remove($k) } else { $settings[$k] = $savedSwitches[$k] } }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
@@ -223,7 +258,7 @@ $env:VICTORY_GAME_DIR = $gameDir
 # the container SARC0015; "Player" is a 2 KB file rewritten at every start.)
 # (Since 2026-11-27 evening also victory_gpu::residency: every 30 s one line with what is on the card and in memory
 # and what was let go or evicted, in every build: what a long session's log needs to show what grows.)
-if (-not $env:VICTORY_LOG -and -not $env:RUST_LOG) { $env:VICTORY_LOG = 'victory_gpu::copystat=info,victory_gpu::host=info,victory_gpu::residency=info,victory_hle::modules::xgamesave=info,warn' }
+if (-not $env:VICTORY_LOG -and -not $env:RUST_LOG) { $env:VICTORY_LOG = 'victory_gpu::copystat=info,victory_gpu::host=info,victory_gpu::residency=info,victory_hle::modules::xgamesave=info,victory_hle::remap=info,warn' }
 # (Since 2026-11-28 afternoon also victory_gpu::host: the frame rate line, so that a play session's log says how fast
 # it ran and when it slowed; tools\fps.ps1 <log> reads it. Some 35 MB of log an hour.)
 $env:NO_COLOR = '1'

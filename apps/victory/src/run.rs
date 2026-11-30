@@ -106,11 +106,19 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    // (Local port, 2026-11-29, of RAZDA4A-XEN 76b5813) `VICTORY_FSR_PC=1`: the
+    // title's FidelityFX calls go to AMD's PC upscaler on the host GPU, and
+    // its console FidelityFX DLLs are not mapped. Chosen before the registry
+    // of our modules is made (the title DLLs' mapping below asks it).
+    #[cfg(windows)]
+    fsr_pc()?;
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
+    #[cfg(windows)]
+    no_console_fidelityfx(&dlls)?;
     let imported: Vec<&str> = image
         .info()
         .imports
@@ -199,6 +207,8 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // (Local port, 2026-11-30, of nv aee4c45a; every build.)
+    quiet_title_watchdog(image.base(), image.info());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -301,6 +311,143 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// Where the title's hang watchdog traps ([`quiet_title_watchdog`]), with
+/// `mov dword [0], 0x4D8BD421`, the 11 bytes found there.
+#[cfg(any(windows, test))]
+const WATCHDOG_TRAP: usize = 0x23c_f683;
+#[cfg(any(windows, test))]
+const WATCHDOG_TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+/// The byte whose bit 0 tells the watchdog's thread to quit.
+#[cfg(any(windows, test))]
+const WATCHDOG_QUIT: usize = 0x71b_6340;
+
+/// Why the watchdog's quit flag is not to be set in an image of `size`
+/// bytes with these `sections`; `None` if it may be. The trap's bytes (which
+/// `trap` reads, called only when they lie inside the image) must be the
+/// ones found there, and the flag must lie in a section the title writes.
+#[cfg(any(windows, test))]
+fn title_watchdog_refused(
+    size: usize,
+    sections: &[victory_pe::SectionInfo],
+    trap: impl FnOnce() -> Vec<u8>,
+) -> Option<String> {
+    const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+    if WATCHDOG_TRAP + WATCHDOG_TRAP_BYTES.len() > size || WATCHDOG_QUIT >= size {
+        return Some(format!(
+            "the image is {size:#x} bytes, too small for the trap at +{WATCHDOG_TRAP:#x} and the flag at +{WATCHDOG_QUIT:#x}"
+        ));
+    }
+    let found = trap();
+    if found != WATCHDOG_TRAP_BYTES {
+        return Some(format!("the bytes at +{WATCHDOG_TRAP:#x} are {found:02x?}, not the trap's"));
+    }
+    let writable = sections.iter().any(|s| {
+        let start = s.rva as usize;
+        let end = start + s.virtual_size.max(s.file_size) as usize;
+        (start..end).contains(&WATCHDOG_QUIT) && s.characteristics & IMAGE_SCN_MEM_WRITE != 0
+    });
+    if !writable {
+        return Some(format!("+{WATCHDOG_QUIT:#x} is in no section the title writes"));
+    }
+    None
+}
+
+/// (Local port, 2026-11-30, of nv aee4c45a, in every build.) The title's
+/// watchdog thread ends the process when the title's heartbeat has not
+/// changed for 30 one-second ticks: it writes to address 0 at `+0x23cf683`,
+/// which reads as a crash (met here in a first run that translated every
+/// shader at 2 fps). A stall that ends is no hang here. Bit 0 of the byte at
+/// `+0x71b6340` is its quit flag: set, its thread leaves
+/// (trustno1-coder/VIctory-NVIDIA#1428, for the image this was read from).
+/// Set only when the trap's 11 bytes are where they were found (another
+/// build of the title is left alone) and the flag's section is writable;
+/// set again every half second, as the title may clear it while it starts.
+/// A real hang then lasts for good instead of ending at 30 s: unattended
+/// runs need a stall limit of their own. `VICTORY_TITLE_WATCHDOG=1`: the
+/// title's watchdog is left as it is.
+///
+/// (This crate has no `tracing`: the lines go to stdout and stderr, which
+/// the launcher writes to the run's log whatever its filter.)
+#[cfg(windows)]
+fn quiet_title_watchdog(base: usize, info: &victory_pe::ImageInfo) {
+    if std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1") {
+        println!(
+            "watchdog       the title's own (VICTORY_TITLE_WATCHDOG=1): 30 s without a frame end the run at +{WATCHDOG_TRAP:#x}"
+        );
+        return;
+    }
+    let trap = || {
+        // SAFETY: inside the mapped image (`title_watchdog_refused` checked
+        // that first); its code is readable.
+        unsafe { std::slice::from_raw_parts((base + WATCHDOG_TRAP) as *const u8, WATCHDOG_TRAP_BYTES.len()) }.to_vec()
+    };
+    if let Some(why) = title_watchdog_refused(info.size_of_image as usize, &info.sections, trap) {
+        eprintln!("VIctory: warning: the title's hang watchdog is left as it is, nothing written: {why}");
+        return;
+    }
+    let flag = base + WATCHDOG_QUIT;
+    let started = std::thread::Builder::new().name("victory-watchdog-off".to_owned()).spawn(move || {
+        // SAFETY: a byte of the image's writable data (the flag the
+        // watchdog reads), checked above; the image stays mapped.
+        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+        loop {
+            byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    match started {
+        Ok(_) => println!(
+            "watchdog       the title's is told to quit (bit 0 of +{WATCHDOG_QUIT:#x}): a long stall does not end the run at \
+             +{WATCHDOG_TRAP:#x} (VICTORY_TITLE_WATCHDOG=1: the title's own)"
+        ),
+        Err(error) => eprintln!("VIctory: warning: the title's hang watchdog could not be told to quit: {error}"),
+    }
+}
+
+/// `VICTORY_FSR_PC=1` (off unless `1`): AMD's PC FidelityFX upscaler from
+/// `VICTORY_FIDELITYFX_DIR` (or `fidelityfx` beside our executable) serves the
+/// title's FidelityFX calls, `VICTORY_FIDELITYFX_FRAMEGEN=1` adds its frame
+/// generation. Asked for and not possible, the run stops here and says why.
+#[cfg(windows)]
+fn fsr_pc() -> Result<()> {
+    use victory_hle::modules::fidelityfx;
+    let framegen = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN").is_ok_and(|v| v.trim() == "1");
+    if !fidelityfx::asked() {
+        if framegen {
+            println!("fidelityfx     VICTORY_FIDELITYFX_FRAMEGEN=1 needs VICTORY_FSR_PC=1 (its inputs are the PC upscaler's): off");
+        }
+        return Ok(());
+    }
+    let dir = fidelityfx::dir().context(
+        "VICTORY_FSR_PC=1 needs AMD's amd_fidelityfx_upscaler_dx12.dll: set VICTORY_FIDELITYFX_DIR to its folder \
+         (or put a fidelityfx folder beside victory.exe)",
+    )?;
+    let version = fidelityfx::use_host_dir(&dir)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("VICTORY_FSR_PC=1: loading the PC FidelityFX upscaler from {}", dir.display()))?;
+    println!("fidelityfx     PC upscaler {version} from {} (VICTORY_FSR_PC=1)", dir.display());
+    if victory_loader::resolution::asked_upscaler() == Some(6) {
+        println!(
+            "fidelityfx     VICTORY_UPSCALER=6 picks the title's TAA: the FidelityFX path, and so the PC upscaler, is not taken \
+             (unset it or set 7)"
+        );
+    }
+    Ok(())
+}
+
+/// With the PC upscaler serving the title, none of the title's console
+/// FidelityFX DLLs may have been mapped (the registry answers for them).
+#[cfg(windows)]
+fn no_console_fidelityfx(dlls: &[(String, victory_loader::LoadedImage)]) -> Result<()> {
+    if !victory_hle::modules::fidelityfx::serving() {
+        return Ok(());
+    }
+    if let Some((name, _)) = dlls.iter().find(|(name, _)| name.to_ascii_lowercase().starts_with("amd_fidelityfx")) {
+        anyhow::bail!("VICTORY_FSR_PC=1: the title's {name} was mapped although the PC upscaler serves it");
+    }
+    Ok(())
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -547,6 +694,48 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::{WATCHDOG_QUIT, WATCHDOG_TRAP_BYTES, title_watchdog_refused};
+
+    fn section(rva: u32, size: u32, characteristics: u32) -> victory_pe::SectionInfo {
+        victory_pe::SectionInfo {
+            name: String::new(),
+            rva,
+            virtual_size: size,
+            file_offset: 0,
+            file_size: 0,
+            characteristics,
+        }
+    }
+
+    /// (nv aee4c45a) The flag is set only where the trap's bytes are those
+    /// found and the flag's section is written; nothing is read past the
+    /// image.
+    #[test]
+    fn the_watchdog_is_told_to_quit_only_where_it_was_found() {
+        let size = WATCHDOG_QUIT + 0x1000;
+        let code = section(0x1000, 0x500_0000, 0x6000_0020);
+        let data = section(0x700_0000, 0x20_0000, 0xc000_0040);
+        let trap = || WATCHDOG_TRAP_BYTES.to_vec();
+        assert_eq!(title_watchdog_refused(size, &[code.clone(), data.clone()], trap), None);
+        // Another build of the title: other bytes there.
+        let other = title_watchdog_refused(size, &[code.clone(), data], || vec![0x90; 11]);
+        assert!(other.is_some_and(|why| why.contains("not the trap's")));
+        // The flag in a section the title only reads.
+        let read_only = section(0x700_0000, 0x20_0000, 0x4000_0040);
+        let other = title_watchdog_refused(size, &[code, read_only], trap);
+        assert!(other.is_some_and(|why| why.contains("no section")));
+        // An image too small for either: its bytes are not read.
+        let read = std::cell::Cell::new(false);
+        let small = title_watchdog_refused(0x1000, &[], || {
+            read.set(true);
+            Vec::new()
+        });
+        assert!(small.is_some() && !read.get());
     }
 }
 

@@ -366,6 +366,11 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// (Local port, 2026-11-30, of nv d6356631) The title root parameters whose raw views
+    /// the shader reads from the 16 bytes below, adding the rest itself (a user data word
+    /// of `victory_shader::emit::USER_VIEW_BIAS` names the parameter), a bit each: found
+    /// once here, not in the user data at every draw ([`Stage::view_biased`]).
+    pub(crate) biased: [u64; 4],
 }
 
 impl Stage {
@@ -374,6 +379,26 @@ impl Stage {
             .translated()
             .expect("host pipelines are made from translated shaders")
     }
+
+    /// Whether the shader adds the bytes the raw view of title root parameter `slot`
+    /// begins early by ([`Stage::biased`]).
+    pub(crate) fn view_biased(&self, slot: u8) -> bool {
+        bias_has(&self.biased, slot)
+    }
+}
+
+/// Whether [`Stage::biased`]'s `bits` hold `slot`.
+fn bias_has(bits: &[u64; 4], slot: u8) -> bool {
+    bits[usize::from(slot / 64)] >> (slot % 64) & 1 != 0
+}
+
+/// [`Stage::biased`] of a shader's user data.
+fn view_bias_slots(words: &[victory_shader::emit::UserData]) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    for u in words.iter().filter(|u| u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)) {
+        bits[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
+    }
+    bits
 }
 
 pub(crate) struct HostPipeline {
@@ -688,6 +713,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                biased: view_bias_slots(&t.user_data),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -1449,6 +1475,74 @@ mod tests {
 
     use super::*;
 
+    /// (Local port, 2026-11-30, of nv d6356631) Which root SRVs begin early, as the pipeline
+    /// finds it once, is what the scan of the user data at each draw found: every slot, on
+    /// random user data.
+    #[test]
+    fn view_bias_slots_are_the_scan_of_the_user_data() {
+        use victory_shader::RootType;
+        use victory_shader::emit::{USER_VIEW_ADDRESS, USER_VIEW_BIAS, UserData};
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..500 {
+            let words: Vec<UserData> = (0..next() % 24)
+                .map(|i| UserData {
+                    index: i as u32,
+                    slot: if next() % 3 == 0 { [0, 63, 64, 255][(next() % 4) as usize] } else { next() as u8 },
+                    root: match next() % 4 {
+                        0 => RootType::Constants,
+                        1 => RootType::Table,
+                        2 => RootType::Other(USER_VIEW_ADDRESS),
+                        _ => RootType::Other(USER_VIEW_BIAS),
+                    },
+                    dword: (next() % 4) as u32,
+                })
+                .collect();
+            let bits = view_bias_slots(&words);
+            for slot in 0..=u8::MAX {
+                let scanned = words.iter().any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
+                assert_eq!(bias_has(&bits, slot), scanned, "round {round}, slot {slot}");
+            }
+        }
+        assert_eq!(view_bias_slots(&[]), [0; 4]);
+    }
+
+    /// (Local, 2026-11-30, for nv 815f58ce) One layout serializes to one bytes, another to
+    /// others. Said, not asserted (it is the runtime's way): whether the runtime gives one
+    /// object for the same bytes made twice. On this PC it does, so pipelines of one layout
+    /// share their root signature already (`bind` sets none between them), which 815f58ce's
+    /// cache would have given; what was left is a list keeping it once per pipeline
+    /// (`HostList::bind_pipeline`).
+    #[test]
+    fn root_signatures_of_one_layout_are_one() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let constants = |n: u32| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: USER_DATA_SPACE, Num32BitValues: n },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let (a, blob) = root_signature(&host.device, &[constants(7)], &[], true).expect("made");
+        let (b, again) = root_signature(&host.device, &[constants(7)], &[], true).expect("made");
+        assert_eq!(blob, again, "the same layout serializes to the same bytes");
+        eprintln!(
+            "root signatures: the runtime's own for the same bytes made twice: {}",
+            if a.as_raw() == b.as_raw() { "one object" } else { "two objects" }
+        );
+        let (c, other) = root_signature(&host.device, &[constants(8)], &[], true).expect("made");
+        assert_ne!(other, blob);
+        assert_ne!(c.as_raw(), a.as_raw());
+    }
+
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
         [outputtopology(\"triangle\")] [numthreads(1, 1, 1)]
@@ -2082,11 +2176,11 @@ mod tests {
         assert_eq!(launch(None, &[[5, 1, 1]]), 5, "one record");
         assert_eq!(launch(Some(3), &[]), 3, "a count the CPU knows");
         assert_eq!(launch(None, &[[2, 1, 1], [3, 1, 1], [4, 1, 1]]), 9, "records one after the other");
-        assert_eq!(launch(None, &[[70_000, 1, 1], [7, 0, 1]]), 65_535, "bounded; an empty dimension");
+        assert_eq!(launch(None, &[[70_000, 1, 1], [7, 0, 1]]), 0, "over the limit: empty, as the clamp; an empty dimension");
         assert_eq!(launch(None, &[[0, 0, 0]]), 0, "a zero record");
         assert_eq!(launch(None, &[[0, 1, 1], [9, 1, 0]]), 0, "zero groups in x, an empty z");
         assert_eq!(launch(None, &[[5, 2, 3]]), 5, "y and z bounded to 1");
-        assert_eq!(launch(None, &[[u32::MAX; 3]]), 65_535, "a slot of all ones: 65,535 groups (our clamp empties it)");
+        assert_eq!(launch(None, &[[u32::MAX; 3]]), 0, "a slot of all ones runs empty, as the clamp runs it");
         assert_eq!(launch(Some(70_000), &[]), 65_535, "a count the CPU knows, bounded");
         // The list's budget (2^27, a mesh group charged as 128): of twenty records of the most
         // groups a dispatch runs, sixteen fit and the others run empty (draws' amplification

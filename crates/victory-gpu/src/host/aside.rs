@@ -7,8 +7,9 @@
 //! What it finds are refreshes of host copies, which are steps of the list
 //! for its submission, and what it makes are descriptors, which the card
 //! reads when the list runs: both are there when the list is closed
-//! (`HostList::close` waits), and the refreshes stand at the place in the
-//! list's steps where the pass was begun.
+//! (`HostList::close` waits; with `VICTORY_COMING_AT_SUBMIT=1` when it is
+//! submitted instead, `Host::coming_due`), and the refreshes stand at the
+//! place in the list's steps where the pass was begun.
 
 use super::*;
 
@@ -18,8 +19,39 @@ pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 /// What is being found, until it is.
 pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
 
-/// Since the last frame line: microseconds lists waited at their close.
+/// Since the last frame line: microseconds lists waited at their close (or
+/// submission: `VICTORY_COMING_AT_SUBMIT`).
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (Local port, 2026-11-30, of nv 0a55f7f2) Since the last frame line:
+/// microseconds submissions waited for passes (`Host::coming_due`).
+pub(crate) static WAITED_AT_SUBMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (Local, 2026-11-30, for `VICTORY_COMING_AT_SUBMIT`) Passes given to the
+/// thread, and of them those done: the thread does them in the order they
+/// were given, so the first `done` of them are.
+static SEQ: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static ENDED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The passes given to the thread so far: [`wait_done`] with this waits for
+/// each of them.
+pub(crate) fn begun() -> u64 {
+    SEQ.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Until the first `n` passes given to the thread are done (and what they
+/// found is with their lists' [`Coming`]).
+pub(crate) fn wait_done(n: u64) {
+    let mut seq = SEQ.lock().unwrap_or_else(|e| e.into_inner());
+    while seq.1 < n {
+        seq = ENDED.wait(seq).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn ended() {
+    SEQ.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+    ENDED.notify_all();
+}
 
 impl Coming {
     /// What was found.
@@ -80,7 +112,15 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
     });
     match thread {
         Some(send) => {
-            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+            let send = send.lock().unwrap_or_else(|e| e.into_inner());
+            // (Numbered under the lock they are given under: in the order the
+            // thread takes them, or done here, in turn, without the thread.)
+            let numbered: Job = Box::new(move || {
+                job();
+                ended();
+            });
+            SEQ.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+            if let Err(job) = send.send(numbered) {
                 (job.0)();
             }
         }
@@ -105,5 +145,28 @@ mod tests {
         assert!(coming.wait().is_empty());
         assert!(begin(|| panic!("a panic of the work")).wait().is_empty());
         assert!(begin(Vec::new).wait().is_empty());
+    }
+
+    /// (Local, 2026-11-30) Passes are done in the order given: one given after
+    /// another that waits is not done before it, and a wait for both sees what
+    /// both found.
+    #[test]
+    fn passes_are_done_in_the_order_given() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let before = begun();
+        let first = begin(move || {
+            let _ = wait.recv();
+            Vec::new()
+        });
+        let second = begin(Vec::new);
+        let given = begun();
+        assert!(given >= before + 2);
+        assert!(second.0.lock().unwrap().is_none());
+        go.send(()).unwrap();
+        wait_done(given);
+        assert!(first.0.lock().unwrap().is_some() && second.0.lock().unwrap().is_some());
+        // A panic of the work ends its pass all the same.
+        let _ = begin(|| panic!("a panic of the work"));
+        wait_done(begun());
     }
 }

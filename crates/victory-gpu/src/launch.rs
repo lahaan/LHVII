@@ -303,7 +303,11 @@ mod tests {
         let part = |fourcc: &[u8; 4]| {
             (0..parts).map(|i| word(32 + 4 * i) as usize).find(|&at| &b[at..at + 4] == fourcc).map(|at| &b[at + 8..at + 8 + word(at + 4) as usize])
         };
-        assert_eq!(part(b"SFI0"), Some(&[0u8; 8][..]), "no shader feature flags (no wave operations)");
+        // No shader feature flags but "UAVs at every stage" (0x4), which the Windows SDK
+        // 10.0.22621.0's dxc sets for an amplification shader and newer ones do not: no wave
+        // operations, no 64-bit types.
+        let flags = part(b"SFI0").map(|f| u64::from_le_bytes(f[..8].try_into().unwrap()));
+        assert_eq!(flags.map(|f| f & !0x4), Some(0), "no shader feature flags (no wave operations)");
         let dxil = part(b"DXIL").expect("a DXIL part");
         let version = u32::from_le_bytes(dxil[..4].try_into().unwrap());
         assert_eq!((version >> 16, version & 0xff), (14, 0x66), "an amplification shader, shader model 6.6");

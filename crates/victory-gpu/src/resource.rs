@@ -1241,6 +1241,11 @@ struct Hosted {
     /// never): the card samples it without our side seeing it, so it is not
     /// picked again for [`evict_spare_ms`].
     spared: std::sync::atomic::AtomicU64,
+    /// (Local, 2026-11-30, `VICTORY_EVICT`) When the pass last gave the copy
+    /// up because a slot shaders pick by index shows it ([`evict_indexed`];
+    /// `crate::host::now_ms`, 0: never): not picked again for
+    /// [`evict_spare_ms`], so that such copies do not fill every pick.
+    skipped: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2529,9 +2534,31 @@ pub(crate) fn size_census() -> [u64; 16] {
 /// wait for room, and what comes back can be no more than what went (it
 /// comes back only below the line); when, over 30 s, half or more of the
 /// bytes taken off came back, the rate is cut to a quarter.
+///
+/// (Local, 2026-11-30, after nv's `VICTORY_SLOT_EVICT`, skornuta's memory
+/// stack, and c9c53541) That evidence was blind where it mattered: in the one
+/// session where the card reached its line, 19,099 of the 19,205 copies taken
+/// in 30 s were made again within those 30 s, textures on screen going black
+/// and coming back. Now a copy is taken only when every slot that shows it is
+/// a slot draws read through a table (`HostHeap::texture_slots_evict`): such
+/// a draw makes its slot again before it reads it, and its reads count as
+/// uses. A copy a slot picked by index shows is given up ([`evict_indexed`])
+/// and not picked again for [`evict_spare_ms`]; the slots taken show the
+/// neutral grey, not black. `VICTORY_EVICT=all` ([`evict_all`]): as before
+/// (every slot, black).
 #[cfg(windows)]
 pub(crate) fn evict_on() -> bool {
     crate::toggled!("VICTORY_EVICT")
+}
+
+/// (Local, 2026-11-30) `VICTORY_EVICT=all`: [`evict_on`] as it was before the
+/// rule of tables' slots, for comparison: copies shown by slots picked by
+/// index are taken too, and the slots taken (and those held back for room,
+/// `HostHeap::texture_slot_held_neutral`) show black.
+#[cfg(windows)]
+pub(crate) fn evict_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("VICTORY_EVICT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all")))
 }
 
 /// (Local, 2026-11-27 evening) `VICTORY_EVICT_IDLE_S` and
@@ -2585,9 +2612,11 @@ static EVICTING: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec
 /// picked to be taken off the card and their bytes; picked copies made again
 /// later and their bytes; copies let go and their bytes; slots nulled; picks
 /// given up (another holder, or still held 10 s after their slots were
-/// nulled); addresses handed to the pass by [`requeue_sweep`].
+/// nulled); addresses handed to the pass by [`requeue_sweep`]; (2026-11-30)
+/// of the picks given up, those a slot picked by index shows
+/// ([`evict_indexed`]).
 #[cfg(windows)]
-pub(crate) static EVICTED: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+pub(crate) static EVICTED: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// (Local, 2026-11-27 evening) The milliseconds since which the card has had
 /// no room (0: it has), as [`evict_plan`] found it.
@@ -2646,6 +2675,18 @@ pub(crate) fn evict_nulled(this: usize, slots: Option<usize>) {
             EVICTED[7].fetch_add(1, Relaxed);
         }
     }
+}
+
+/// (Local, 2026-11-30) The pass gave up `this`'s copy: a slot shaders pick by
+/// index shows it, where its use leaves no trace ([`evict_on`]). Counted as
+/// given up, and not picked again for [`evict_spare_ms`] (placed title
+/// textures are never released, so `this` stays valid).
+#[cfg(windows)]
+pub(crate) fn evict_indexed(this: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    resource(this as This).host.skipped.store(crate::host::now_ms().max(1), Relaxed);
+    EVICTED[7].fetch_add(1, Relaxed);
+    EVICTED[9].fetch_add(1, Relaxed);
 }
 
 /// (Local, 2026-11-27 evening) Once a second: lets go of the copies whose
@@ -2814,11 +2855,16 @@ fn evict_plan(memory: Option<[u64; 4]>, all: &std::collections::BTreeSet<usize>)
             // pick by index; taken again every half minute it would blink
             // for as long as the card stays full.)
             let spared = r.host.spared.load(Relaxed);
+            // (2026-11-30) Nor one given up lately as a slot picked by index
+            // shows it ([`evict_indexed`]): it would take the place of one
+            // that can go, every second.
+            let skipped = r.host.skipped.load(Relaxed);
             (used != 0
                 && r.host.placed.load(Relaxed)
                 && fills(&r.desc)
                 && crate::host::long_ago(used, idle_ms, 60)
-                && (spared == 0 || now.saturating_sub(spared) >= spare_ms))
+                && (spared == 0 || now.saturating_sub(spared) >= spare_ms)
+                && (skipped == 0 || now.saturating_sub(skipped) >= spare_ms))
                 .then_some((used & 0xffff_ffff, at))
         })
         .collect();
@@ -3037,6 +3083,13 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    /// (Local, 2026-11-29) A host texture of no title resource, in host
+    /// state `state`, for the tests of what holds one (`crate::framegen`).
+    #[cfg(test)]
+    pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::new(texture, state))
     }
 
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
@@ -3470,6 +3523,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             evicted: std::sync::atomic::AtomicBool::new(false),
             spared: std::sync::atomic::AtomicU64::new(0),
+            skipped: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4082,6 +4136,31 @@ pub(crate) fn test_buffer(width: u64) -> This {
         &RESOURCE_IIDS[0],
         &mut out,
     );
+    assert_eq!(hr, S_OK);
+    out
+}
+
+/// (Local, 2026-11-30, from nv c8f08560's `readback_test_descriptions`) A
+/// committed 256x256 `R32_FLOAT` texture shaders may write (a kind the
+/// ocean's height map is), for the tests of `crate::texback`.
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_256_r32f() -> This {
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: 256,
+        height: 256,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 41,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 4,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     assert_eq!(hr, S_OK);
     out
 }

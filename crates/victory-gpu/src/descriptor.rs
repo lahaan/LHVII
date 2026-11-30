@@ -846,6 +846,43 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     }
 }
 
+/// [`release_dynamic`] for every range (title heap, host heap instance,
+/// first, count) a list gives back. (Local port, 2026-11-30, of the batched
+/// release of nv c900ee53; with `VICTORY_DYNAMIC_BITS=1`, off by default:
+/// the heaps looked up once and each host heap's lock taken once for all of
+/// them, not once per table; `HostHeap::release` 20 ms/s, its lock waits
+/// among the 34 ms/s of the dynamic slots', nv's profile.)
+#[cfg(windows)]
+pub(crate) fn release_dynamic_all(ranges: impl IntoIterator<Item = (usize, u64, u32, u32)>) {
+    if crate::draw::asked_switch!("VICTORY_DYNAMIC_BITS") == 0 {
+        for (heap, id, first, n) in ranges {
+            release_dynamic(heap, id, first, n);
+        }
+        return;
+    }
+    // By host heap instance, in the order first named (a list's are nearly
+    // always all of one).
+    let mut groups: Vec<((usize, u64), Vec<(u32, u32)>)> = Vec::new();
+    for (heap, id, first, n) in ranges {
+        match groups.iter_mut().find(|(key, _)| *key == (heap, id)) {
+            Some((_, group)) => group.push((first, n)),
+            None => groups.push(((heap, id), vec![(first, n)])),
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for ((heap, id), group) in groups {
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch_of(id, &group);
+        }
+    }
+}
+
 /// (Local, 2026-11-28, from foxhound/nv 47747d6) The identity of the host
 /// heap behind the title heap at `heap` (`host::HostHeap::id`; 0 without
 /// one), noted with the dynamic slots a list takes of it
@@ -903,6 +940,15 @@ impl Drop for Heap {
         heaps.retain(|&(_, _, h)| h != at);
         // (Local back-port (2026-11-26) of avatarmanz/VIctory-7900XTX renderer port 2.)
         crate::port_descriptors::let_go(self.start);
+        // (Local, 2026-11-30, from nv 450e25b8, after Marvisak#2234) Its host
+        // heap's entry in the table of title memory by address goes with it,
+        // once the heaps' lock is let go: kept by its address, it was
+        // inherited by the next host heap made there.
+        drop(heaps);
+        #[cfg(windows)]
+        if let Some(Some(host)) = self.host.get() {
+            crate::memory::release_heap(std::ptr::from_ref(host) as usize);
+        }
     }
 }
 
@@ -1022,7 +1068,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1079,16 +1125,20 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
+///
+/// (Local port, 2026-11-30, of nv 9a8249b2's hash maps, not its lock split: ours shards the
+/// readers.) Its three indexes are hash maps ([`ViewHash`]), not ordered ones: nothing goes
+/// through them in order, and an ordered map compared up to 30 words of a view per level.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: ViewMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: ViewMap<Shape, u32>,
     /// (Local, 2026-11-28, from foxhound/nv 89fd936) Entries of views that
     /// no resource releases (constant buffer views and views of placed
     /// memory that did not fit a record), oldest first, with the generation
@@ -1119,13 +1169,61 @@ unsafe impl Sync for ViewsCell {}
 
 static VIEWS_HELD: ViewsCell = ViewsCell(std::cell::UnsafeCell::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    by_resource: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shape_index: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ownerless: std::collections::VecDeque::new(),
 }));
+
+/// (Local port, 2026-11-30, of nv 9a8249b2's `FastMap`) A map of [`Views`].
+type ViewMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<ViewHash>>;
+
+/// (Local port, 2026-11-30, of nv 9a8249b2's `FxHasher`, with no crate for it) A hash for
+/// the views and shapes of [`Views`]: eight bytes a step (a view is up to 124), a multiply
+/// and a rotation each; the result turned so that the bits the map's buckets go by are its
+/// best. The keys are the title's descriptions, which nothing chooses to collide.
+#[derive(Default)]
+struct ViewHash(u64);
+
+impl ViewHash {
+    const K: u64 = 0xf135_7aea_2e62_a9c5;
+
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(ViewHash::K);
+    }
+}
+
+impl std::hash::Hasher for ViewHash {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut eights = bytes.chunks_exact(8);
+        for eight in &mut eights {
+            self.add(u64::from_le_bytes(eight.try_into().expect("eight bytes")));
+        }
+        let rest = eights.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(last) ^ (rest.len() as u64) << 59);
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.add(u64::from(n));
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
 
 /// (Local, 2026-11-28, from foxhound/nv 89fd936) How many table entries of
 /// views without a resource are kept ([`Views::ownerless`]). Once the shapes
@@ -1767,11 +1865,18 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 }
 
 /// Device method.
+///
+/// (Local, 2026-11-30, from nv 42fe996e, makmatvey's Marvisak/VIctory#2449)
+/// A null `desc` writes a null constant buffer view (`Constant(0, 0)`, which
+/// the host makes as a null view), as D3D12's `CreateConstantBufferView`
+/// does. It left the slot as it was, so the view written there before stayed
+/// live.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    let view = match words(desc) {
+        Some([lo, hi, size, _]) => View::Constant(u64::from(lo) | u64::from(hi) << 32, size),
+        None => View::Constant(0, 0),
+    };
+    record(handle, view);
 }
 
 /// Device method.
@@ -2210,6 +2315,52 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    /// (Local, 2026-11-30, from nv 450e25b8) A released view heap takes its
+    /// host heap's entry in the table of title memory by address with it: a
+    /// heap made later at the same address does not inherit its run.
+    #[cfg(windows)]
+    #[test]
+    fn a_released_view_heap_lets_go_of_its_memory_entry() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 64, flags: SHADER_VISIBLE, nodes: 1 };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let release = |h: This| slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        let Some(host_heap) = heap(h).host() else {
+            release(h);
+            return;
+        };
+        let key = std::ptr::from_ref(host_heap) as usize;
+        let ready = crate::memory::ready(&list, host_heap, &[], &[], &[], crate::memory::Use::Reads, None).is_some();
+        assert!(!ready || crate::memory::has_heap(key));
+        assert_eq!(release(h), 0);
+        assert!(!crate::memory::has_heap(key), "the entry went with its heap");
+        list.close();
+    }
+
+    /// (Local, 2026-11-30, from nv 42fe996e) A null constant buffer view
+    /// description writes a null view over the slot, as D3D12 does: the view
+    /// there before is not read again.
+    #[test]
+    fn a_null_cbv_clears_the_view_there_before() {
+        let null = std::ptr::null();
+        let mut slots = [0u64; 2 * 4];
+        let at = slots.as_mut_ptr() as u64;
+        create_cbv(null, &[0x1000, 1, 256, 0], at);
+        assert_eq!(view(at), Some(View::Constant(0x1_0000_1000, 256)));
+        create_cbv(null, std::ptr::null(), at);
+        assert_eq!(view(at), Some(View::Constant(0, 0)));
+        create_srv(null, null, std::ptr::null(), at);
+        assert_eq!(view(at), Some(View::Shader(0, None)));
+        create_cbv(null, std::ptr::null(), at);
+        assert_eq!(view(at), Some(View::Constant(0, 0)));
+    }
+
     #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();
@@ -2342,6 +2493,70 @@ mod tests {
         }
     }
 
+    /// (Local port, 2026-11-30, of nv 9a8249b2) The table's indexes by [`ViewHash`] answer
+    /// as the ordered maps did, for views, shapes and resources, on random input; and the
+    /// hash spreads views that differ in one word over the bits a map goes by.
+    #[test]
+    fn view_maps_answer_as_ordered_maps() {
+        use std::hash::BuildHasher;
+        let mut seed = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let view = |r: u64| {
+            let w = (r >> 8) as u32;
+            match r % 6 {
+                0 => View::Constant(0x1_0000_0000 + u64::from(w % 512) * 256, 256 << (w % 2)),
+                1 => View::Shader(w as usize % 64, (r & 1 << 40 != 0).then_some([w % 4; 10])),
+                2 => View::Unordered(w as usize % 64, w as usize % 3, (r & 1 << 40 != 0).then_some([w % 4; 10])),
+                3 => View::Sampler([w % 16; 13]),
+                4 => View::ConsoleSampler([w % 16; 27]),
+                _ => {
+                    let mut desc = [w % 5; 16];
+                    desc[10] = w % 64;
+                    View::Placed(r & 1 << 40 != 0, [(w >> 8) % 3; 14], desc)
+                }
+            }
+        };
+        let (mut ours, mut theirs) = (ViewMap::<View, u32>::default(), std::collections::BTreeMap::new());
+        let (mut shapes, mut ordered) = (ViewMap::<Shape, u32>::default(), std::collections::BTreeMap::new());
+        let (mut owners, mut by) = (ViewMap::<usize, u32>::default(), std::collections::BTreeMap::new());
+        for i in 0..30_000u32 {
+            let r = next();
+            let v = view(r);
+            let shape = shape_of(r & 1 != 0, &[(r >> 9) as u32 % 7; 14], &[(r >> 12) as u32 % 5; 16]).0;
+            let owner = 0x7ff0_0000_0000 + (r >> 20) as usize % 500 * 0x80;
+            if next() % 3 == 0 {
+                assert_eq!(ours.remove(&v), theirs.remove(&v));
+                assert_eq!(shapes.remove(&shape), ordered.remove(&shape));
+                assert_eq!(owners.remove(&owner), by.remove(&owner));
+            } else {
+                assert_eq!(ours.insert(v.clone(), i), theirs.insert(v.clone(), i));
+                assert_eq!(shapes.insert(shape, i), ordered.insert(shape, i));
+                assert_eq!(owners.insert(owner, i), by.insert(owner, i));
+            }
+            assert_eq!(ours.get(&v), theirs.get(&v));
+            assert_eq!(shapes.get(&shape), ordered.get(&shape));
+            assert_eq!(owners.get(&owner), by.get(&owner));
+            assert_eq!((ours.len(), shapes.len(), owners.len()), (theirs.len(), ordered.len(), by.len()));
+        }
+        // 4,096 views a word apart: as many low bits (the bucket) as random hashes would
+        // give (some 2,590 of 4,096), and the top seven bits (the map's tags) all used.
+        let build = std::hash::BuildHasherDefault::<ViewHash>::default();
+        let (mut low, mut top) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for n in 0..4096u32 {
+            let mut desc = [7u32; 16];
+            desc[3] = n;
+            let h = build.hash_one(View::Placed(false, [1; 14], desc));
+            low.insert(h & 0xfff);
+            top.insert(h >> 57);
+        }
+        assert!(low.len() > 2300 && top.len() > 120, "{} {}", low.len(), top.len());
+    }
+
     /// (Local, 2026-11-28, from foxhound/nv 89fd936) Entries of views no
     /// resource releases stay under their cap: the oldest go stale, the
     /// newest still name their views, entries are reused rather than added,
@@ -2350,11 +2565,11 @@ mod tests {
     fn ownerless_entries_are_capped() {
         let mut views = Views {
             list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
-            by_resource: std::collections::BTreeMap::new(),
+            index: ViewMap::default(),
+            by_resource: ViewMap::default(),
             free: Vec::new(),
             shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
+            shape_index: ViewMap::default(),
             ownerless: std::collections::VecDeque::new(),
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);

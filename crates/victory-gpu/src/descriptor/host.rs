@@ -13,6 +13,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+// (Local port, 2026-11-30, of nv b60b3e2f, `VICTORY_DYNAMIC_BITS`) The taken
+// dynamic slots, flags or bits ([`HostHeap::dynamic`]).
+mod taken;
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -131,6 +135,9 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
+    /// (Local port, 2026-11-30, of nv 65e275c9) The shader-visible start, asked once
+    /// ([`HostHeap::gpu_handle`]).
+    gpu: u64,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
@@ -173,8 +180,9 @@ pub(crate) struct HostHeap {
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Holding]>,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset): a flag each, or with `VICTORY_DYNAMIC_BITS=1`
+    /// a bit each ([`taken`]).
+    next: Mutex<(u32, taken::Taken)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -752,6 +760,73 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some(texture.clone())
+}
+
+/// (Local, 2026-11-30) Whether `view` is a texture view in an integer format
+/// (or a stencil plane's): [`neutral_for`]'s grey, read as integers, would be
+/// an arbitrary number (an index, an ID) where the null view reads 0, so the
+/// grey stand-ins of eviction and of slots held for room leave those null.
+fn integer_view(view: &View) -> bool {
+    let words = match view {
+        View::Shader(_, Some(desc)) => desc[0],
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[0],
+        _ => return false,
+    };
+    matches!(
+        DXGI_FORMAT(crate::resource::pc_format(words) as i32),
+        DXGI_FORMAT_R32G32B32A32_UINT
+            | DXGI_FORMAT_R32G32B32A32_SINT
+            | DXGI_FORMAT_R32G32B32_UINT
+            | DXGI_FORMAT_R32G32B32_SINT
+            | DXGI_FORMAT_R16G16B16A16_UINT
+            | DXGI_FORMAT_R16G16B16A16_SINT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R32G32_SINT
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_R10G10B10A2_UINT
+            | DXGI_FORMAT_R8G8B8A8_UINT
+            | DXGI_FORMAT_R8G8B8A8_SINT
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R16G16_SINT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R8G8_SINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SINT
+    )
+}
+
+/// (Local, 2026-11-30, `VICTORY_EVICT`) What [`HostHeap::texture_slots_evict`]
+/// does with a picked copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictPick {
+    /// Its slots are taken.
+    Take,
+    /// Given up: no slot of this heap shows it, or something else holds it
+    /// too (a list, a slot elsewhere).
+    Elsewhere,
+    /// Given up: a slot of it is not a table's (a shader picks it by index,
+    /// or it is a dynamic one), so its use leaves no trace.
+    Indexed,
+}
+
+/// (Local, 2026-11-30, after nv's `VICTORY_SLOT_EVICT`, skornuta's memory
+/// stack) The copy shown by the slots `holding`, which with the title texture
+/// hold every reference to it (`all_here`), is taken only if every one of
+/// them is a table's (`table`); with `all` (`VICTORY_EVICT=all`) whatever
+/// they are, as before.
+fn evict_pick(holding: &[u32], all_here: bool, all: bool, table: impl Fn(u32) -> bool) -> EvictPick {
+    if holding.is_empty() || !all_here {
+        EvictPick::Elsewhere
+    } else if all || holding.iter().all(|&slot| table(slot)) {
+        EvictPick::Take
+    } else {
+        EvictPick::Indexed
+    }
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -1941,7 +2016,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2221,6 +2296,7 @@ impl HostHeap {
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
+            gpu,
             step,
             count,
             dynamic: extra,
@@ -2239,7 +2315,7 @@ impl HostHeap {
             kept: (0..count + extra)
                 .map(|_| Holding { raw: std::sync::atomic::AtomicUsize::new(0), resource: Mutex::new(None) })
                 .collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, taken::Taken::new(extra as usize, taken::bits_wanted()))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2361,36 +2437,10 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
-        let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // (Local port, 2026-11-30: the search, as it was or by bits, and the
+        // slots taken under the lock, in [`taken::take`].)
+        let found = taken::take(&self.next, &self.free, &self.too_long, self.dynamic, n, taken::bits_wanted());
         let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
-            }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
@@ -2403,10 +2453,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        Some(self.count + first)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -2507,6 +2554,41 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
+    }
+
+    /// (Local, 2026-11-30, from nv c9c53541) Title slot `index`, held back for
+    /// lack of room ([`HostHeap::texture_slot_held`]), that shows nothing yet
+    /// (the title wrote it, and its write made it null): it shows the neutral
+    /// grey of the kind of the record at `handle` ([`neutral_for`]) until the
+    /// pass makes it, not black for as long as the card stays full. A slot
+    /// that shows something (an earlier view, [`keep_shown`]) is left as it
+    /// is; so are integer views. `VICTORY_EVICT=all`: black, as before.
+    pub(crate) fn texture_slot_held_neutral(&self, index: u32, handle: u64) {
+        use windows::core::Interface;
+        if self.sampler || index >= self.count || crate::resource::evict_all() {
+            return;
+        }
+        let key = record_key(handle);
+        let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
+            return;
+        };
+        if !is_texture_view(&view) || integer_view(&view) {
+            return;
+        }
+        let _made = self.made.lock(index);
+        if self.made.get(index) != Some(0) {
+            return;
+        }
+        // Shown already (held before).
+        let grey = neutral().map(|t| t.as_raw() as usize);
+        if grey.is_some() && self.kept.get(index as usize).map(|h| h.raw.load(std::sync::atomic::Ordering::Acquire)) == grey {
+            return;
+        }
+        self.quick_is(index, 0);
+        let kept = neutral_for(&view, self.at(index));
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, kept);
     }
 
     /// See [`TextureQueue::room`].
@@ -2876,6 +2958,15 @@ impl HostHeap {
     /// holds too (a list, a table's slot, a slot of another view) is left as
     /// it is: nulling its slots would free nothing. Returns the slots made
     /// null.
+    ///
+    /// (Local, 2026-11-30, after nv's `VICTORY_SLOT_EVICT`, skornuta's memory
+    /// stack, and c9c53541) Only when every one of those slots is a slot draws
+    /// read through a table ([`HostHeap::table_slot`], [`evict_pick`]): one a
+    /// shader picks by index is read with no trace, and its copy looked idle
+    /// while it was on screen. Such a copy is given up and not picked again
+    /// for a while (`crate::resource::evict_indexed`). The slots taken show
+    /// the neutral grey ([`HostHeap::unmake_neutral`]). `VICTORY_EVICT=all`:
+    /// every slot, black, as before.
     pub(crate) fn texture_slots_evict(&self, frame: u64, back_in: u64) -> usize {
         if self.sampler {
             return 0;
@@ -2891,21 +2982,33 @@ impl HostHeap {
         let shows = |slot: u32, texture: usize| {
             self.kept.get(slot as usize).is_some_and(|h| h.raw.load(std::sync::atomic::Ordering::Acquire) == texture)
         };
+        let all = crate::resource::evict_all();
         let mut nulled = Vec::new();
         for (this, texture, slots) in at {
             let holding: Vec<u32> = slots.into_iter().filter(|&slot| shows(slot, texture)).collect();
             // Its references: the title texture's and one for each slot.
             let all_here = crate::resource::holders(this)
                 .is_some_and(|(now, references)| now == texture && references as usize == holding.len() + 1);
-            if holding.is_empty() || !all_here {
-                crate::resource::evict_nulled(this, None);
-                continue;
+            match evict_pick(&holding, all_here, all, |slot| self.table_slot(slot)) {
+                EvictPick::Take => {}
+                EvictPick::Elsewhere => {
+                    crate::resource::evict_nulled(this, None);
+                    continue;
+                }
+                EvictPick::Indexed => {
+                    crate::resource::evict_indexed(this);
+                    continue;
+                }
             }
             let before = nulled.len();
             for slot in holding {
                 let _made = self.made.lock(slot);
                 if self.made.get(slot).is_some_and(|key| key != 0) && shows(slot, texture) {
-                    self.unmake(slot);
+                    if all {
+                        self.unmake(slot);
+                    } else {
+                        self.unmake_neutral(slot);
+                    }
                     nulled.push(slot);
                 }
             }
@@ -2933,7 +3036,7 @@ impl HostHeap {
     pub(crate) fn dynamic_census(&self) -> [u64; 2] {
         let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = [0u64; 2];
-        for (at, &taken) in guard.1.iter().enumerate() {
+        for (at, taken) in (0..guard.1.len()).map(|at| (at, guard.1.get(at) == Some(true))) {
             if taken {
                 c[1] += 1;
             } else if self
@@ -3302,6 +3405,26 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// (Local, 2026-11-30, from nv c9c53541) [`HostHeap::unmake`] of a slot
+    /// eviction takes ([`HostHeap::texture_slots_evict`]): a 2D texture's or
+    /// an array's shows the neutral grey (0.5) until it is made again, not
+    /// black (a wrong pick then is grey, not black, nor green where the title
+    /// reads two channels as a normal or chroma). Integer views stay null
+    /// ([`integer_view`]). Under its lock.
+    fn unmake_neutral(&self, index: u32) {
+        let view = self.made.get(index).filter(|&key| key != 0).and_then(|key| view_at(key as u32, (key >> 32) as u32));
+        let Some(view) = view.filter(|view| !integer_view(view)) else {
+            return self.unmake(index);
+        };
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        let kept = neutral_for(&view, self.at(index));
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, kept);
+    }
+
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
     /// what they were made from then, become null. None of their locks is
     /// held here; one made from another record meanwhile is left as it is.
@@ -3378,6 +3501,16 @@ impl HostHeap {
         self.tabled
             .get(index as usize)
             .map_or(0, |s| s.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// (Local, 2026-11-30, `VICTORY_EVICT`, as nv's `slots_showing` after
+    /// c9c53541) Whether slot `index` is a title slot a draw has read through
+    /// a table or made a table of (at any time: an idle one stays so past
+    /// [`TABLED_FRAMES`]), with such slots out of the queue: the draw that
+    /// reads it makes it again itself. Not a dynamic slot, nor one only
+    /// shaders pick by index.
+    fn table_slot(&self, index: u32) -> bool {
+        index < self.count && !self.sampler && tabled_out() && self.tabled_stamp(index) != 0
     }
 
     /// The queue's part of a write of title slot `index` in `frame`:
@@ -3594,8 +3727,14 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        // (Local, 2026-11-27 evening) Made null first, while still taken: no
-        // table can be given them meanwhile ([`release_null`]).
+        self.null_released(first, n);
+        taken::give(&self.next, &self.free, &self.too_long, self.dynamic, [(at, n)], taken::bits_wanted());
+    }
+
+    /// (Local, 2026-11-27 evening) Made null first, while still taken: no
+    /// table can be given them meanwhile ([`release_null`]). `first`: a slot
+    /// index of the heap's, a dynamic one.
+    fn null_released(&self, first: u32, n: u32) {
         if release_null() {
             let end = first.saturating_add(n).min(self.count + self.dynamic);
             for index in first..end {
@@ -3605,13 +3744,27 @@ impl HostHeap {
                 }
             }
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+    }
+
+    /// (Local port, 2026-11-30, of the batched release of nv c900ee53;
+    /// `VICTORY_DYNAMIC_BITS=1`) [`HostHeap::release_of`] for all the ranges
+    /// (first, count) of a list at once: each made null as one alone is
+    /// ([`release_null`], outside the lock), then all given back under one
+    /// take of the lock, not one per table.
+    pub(crate) fn release_batch_of(&self, id: u64, ranges: &[(u32, u32)]) {
+        if id != self.id {
+            return;
+        }
+        let mut given = Vec::with_capacity(ranges.len());
+        for &(first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            self.null_released(first, n);
+            given.push((at, n));
+        }
+        if !given.is_empty() {
+            taken::give(&self.next, &self.free, &self.too_long, self.dynamic, given, taken::bits_wanted());
         }
     }
 
@@ -3983,8 +4136,14 @@ impl HostHeap {
 
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        // SAFETY: a live shader-visible heap.
-        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        // (Local port, 2026-11-30, of nv 65e275c9, `VICTORY_DRAW_LEAN`) The start kept at
+        // creation (a heap's start never moves), not a driver call per bound table.
+        let start = if crate::draw::draw_lean() {
+            self.gpu
+        } else {
+            // SAFETY: a live shader-visible heap.
+            unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr }
+        };
         D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: start + u64::from(index) * u64::from(self.step),
         }
@@ -6983,6 +7142,61 @@ mod tests {
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
     }
 
+    /// (Local, 2026-11-30, `VICTORY_EVICT`, after nv's `VICTORY_SLOT_EVICT`)
+    /// A picked copy is taken only when every slot that shows it is a
+    /// table's: one shown by a slot only shaders pick by index (or by a
+    /// dynamic slot) is given up, whatever the other slots are. With
+    /// `VICTORY_EVICT=all`, as before. A table's slot stays one long after
+    /// its table (an idle texture on a table is still a candidate).
+    #[test]
+    fn eviction_takes_only_copies_that_tables_alone_show() {
+        let table = |slot: u32| slot < 4;
+        assert_eq!(evict_pick(&[1, 2], true, false, table), EvictPick::Take);
+        assert_eq!(evict_pick(&[1, 5], true, false, table), EvictPick::Indexed);
+        assert_eq!(evict_pick(&[5], true, false, table), EvictPick::Indexed);
+        assert_eq!(evict_pick(&[1, 5], true, true, table), EvictPick::Take);
+        assert_eq!(evict_pick(&[], true, false, table), EvictPick::Elsewhere);
+        assert_eq!(evict_pick(&[1], false, false, table), EvictPick::Elsewhere);
+        assert_eq!(evict_pick(&[5], false, true, table), EvictPick::Elsewhere);
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let frame = 100;
+        assert!(!heap.table_slot(3), "never a table's: picked by index");
+        heap.tabled_in(3, true, frame);
+        heap.tabled_in(4, false, frame);
+        assert!(heap.table_slot(3) && heap.table_slot(4));
+        // Long after: still a table's (the draw makes it again when it reads it).
+        assert!(!heap.tabled_lately(3, frame + 1 + TABLED_FRAMES) && heap.table_slot(3));
+        // Past the title slots: a dynamic one, never.
+        assert!(!heap.table_slot(heap.count()));
+        let at = |slot: u32| heap.table_slot(slot);
+        assert_eq!(evict_pick(&[3, 4], true, false, at), EvictPick::Take);
+        assert_eq!(evict_pick(&[3, 5], true, false, at), EvictPick::Indexed);
+    }
+
+    /// (Local, 2026-11-30) The grey stand-in is for colour views; an integer
+    /// view (an index, an ID) stays null.
+    #[test]
+    fn integer_views_get_no_grey_stand_in() {
+        let shader = |format: u32| View::Shader(0, Some([format, 4, 0, 0, 0, 1, 0, 0, 0, 0]));
+        assert!(!integer_view(&shader(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32)));
+        assert!(!integer_view(&shader(DXGI_FORMAT_BC1_UNORM.0 as u32)));
+        assert!(integer_view(&shader(DXGI_FORMAT_R32_UINT.0 as u32)));
+        assert!(integer_view(&shader(DXGI_FORMAT_R8_UINT.0 as u32)));
+        // The console's stencil plane (120 is the host's 47).
+        assert!(integer_view(&shader(120)));
+        let placed = |format: u32| {
+            let mut desc = [0u32; 16];
+            desc[0] = format;
+            desc[1] = 4;
+            View::Placed(false, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0x105, 0, 0], desc)
+        };
+        assert!(integer_view(&placed(DXGI_FORMAT_R16_SINT.0 as u32)));
+        assert!(!integer_view(&placed(DXGI_FORMAT_R16_FLOAT.0 as u32)));
+        assert!(!integer_view(&View::Constant(0x1000, 256)));
+    }
+
     #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -7016,6 +7230,25 @@ mod tests {
         );
         a.release_of(a.id(), first, 2);
         assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
+    }
+
+    /// (Local, 2026-11-30, `VICTORY_DYNAMIC_BITS`) A list's ranges given back
+    /// at once go back as each alone would: only to the heap that gave them,
+    /// title slots and ranges given twice changing nothing.
+    #[test]
+    fn dynamic_slots_given_back_at_once_are_as_one_by_one() {
+        let (Some(a), Some(b)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
+            return; // no host GPU
+        };
+        let free = |h: &HostHeap| h.free.load(std::sync::atomic::Ordering::Relaxed);
+        let all = free(&a);
+        let ranges = [(a.dynamic(5).unwrap(), 5), (a.dynamic(7).unwrap(), 7), (a.dynamic(3).unwrap(), 3)];
+        assert_eq!(free(&a), all - 15);
+        a.release_batch_of(b.id(), &ranges);
+        assert_eq!(free(&a), all - 15, "another heap's identity frees nothing");
+        a.release_batch_of(a.id(), &[(0, 4), ranges[0], ranges[1], ranges[1], ranges[2]]);
+        assert_eq!(free(&a), all);
+        assert_eq!(a.dynamic(15), Some(ranges[2].0 + 3));
     }
 
     #[test]

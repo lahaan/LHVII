@@ -16,6 +16,10 @@ pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
+// (Local port, 2026-11-29, of RAZDA4A-XEN 76b5813: the PC FidelityFX
+// upscaler for the title's console one, `VICTORY_FSR_PC=1`.)
+#[cfg(windows)]
+pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
@@ -72,5 +76,14 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Only while the PC upscaler serves the title (`fidelityfx::use_host_dir`,
+    // before this is made); otherwise the title's own DLLs are mapped.
+    #[cfg(windows)]
+    {
+        fidelityfx::REGISTRY_MADE.store(true, std::sync::atomic::Ordering::Release);
+        if fidelityfx::serving() {
+            all.push(fidelityfx::module());
+        }
+    }
     all
 }

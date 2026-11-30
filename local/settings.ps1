@@ -22,7 +22,7 @@ param([switch]$NoWindow, [switch]$BuildOnly, [string]$File = "$PSScriptRoot\vict
 # What the window shows when nothing is saved: play.ps1's own defaults.
 function Get-DefaultChoices {
     [ordered]@{
-        console = 'series-s'; upscaler = 'taa'; rayTracing = $false; windowMax = ''; fullscreen = $false; build = 'lean'
+        console = 'series-s'; upscaler = 'taa'; frameGen = $false; rayTracing = $false; windowMax = ''; fullscreen = $false; fpsCap = 0; build = 'lean'
         ambient = 0.8; ambientHold = $true; evict = $true; wcNoBack = $true; textureMax = 'off'; pinSubmit = $false; plain = $false
         mouse = 'stick'; mouseSens = 1.0; invertY = $false; extra = ''
     }
@@ -93,6 +93,8 @@ function ConvertTo-PlayCommand($Choices) {
     if ($Choices.build -and $Choices.build -ne 'lean') { $a += "-Build $($Choices.build)" }
     if ($Choices.pinSubmit) { $a += '-PinSubmit' }
     if ($Choices.fullscreen) { $a += '-Fullscreen' }
+    if ($Choices.frameGen) { $a += '-FrameGen' } elseif ($Choices.upscaler -eq 'pcfsr') { $a += '-FsrPc' }
+    if ([double]$Choices.fpsCap -gt 0) { $a += '-FpsCap ' + ([double]$Choices.fpsCap).ToString([System.Globalization.CultureInfo]::InvariantCulture) }
     if ($Choices.plain) { $a += '-Plain' }
     $m = ConvertTo-SwitchMap $Choices
     if ($m.Count) { $a += '-More @{' + (($m.Keys | ForEach-Object { "$_='" + ($m[$_] -replace "'", "''") + "'" }) -join '; ') + '}' }
@@ -105,6 +107,7 @@ function Save-Choices($Choices, [string]$Path) {
     $saved = [ordered]@{
         console = "$($Choices.console)"; rayTracing = [bool]$Choices.rayTracing; windowMax = "$($Choices.windowMax)"
         build = "$($Choices.build)"; pinSubmit = [bool]$Choices.pinSubmit; plain = [bool]$Choices.plain; fullscreen = [bool]$Choices.fullscreen
+        fpsCap = [double]$Choices.fpsCap; fsrPc = ($Choices.upscaler -eq 'pcfsr' -or [bool]$Choices.frameGen); frameGen = [bool]$Choices.frameGen
         switches = ConvertTo-SwitchMap $Choices
     }
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
@@ -121,14 +124,16 @@ function Read-Choices([string]$Path) {
     catch { $script:LeonidaReadWarning = "Could not read ${Path}: $($_.Exception.Message)"; Write-Warning $script:LeonidaReadWarning; return $c }
     if (-not $o) { return $c }
     foreach ($k in 'console', 'windowMax', 'build') { if ($null -ne $o.$k -and "$($o.$k)" -ne '') { $c[$k] = "$($o.$k)" } }
-    foreach ($k in 'rayTracing', 'pinSubmit', 'plain', 'fullscreen') { if ($null -ne $o.$k) { $c[$k] = [bool]$o.$k } }
+    foreach ($k in 'rayTracing', 'pinSubmit', 'plain', 'fullscreen', 'frameGen') { if ($null -ne $o.$k) { $c[$k] = [bool]$o.$k } }
+    if ([bool]$o.fsrPc -or [bool]$o.frameGen) { $c.upscaler = 'pcfsr' }
+    if ($null -ne $o.fpsCap) { $d = 0.0; if ([double]::TryParse("$($o.fpsCap)", [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and $d -ge 0 -and $d -le 60) { $c.fpsCap = [math]::Round($d) } }
     if ($c.console -notin 'series-s', 'series-x') { $script:LeonidaReadWarning = "Saved console '$($c.console)' not known: Series S shown."; $c.console = 'series-s' }
     $extra = @()
     if ($o.switches) {
         foreach ($p in $o.switches.PSObject.Properties) {
             $n = $p.Name; $v = "$($p.Value)"; $used = $true
             switch -CaseSensitive ($n) {
-                'VICTORY_UPSCALER' { if ($v -eq '7') { $c.upscaler = 'fsr' } elseif ($v -eq '6') { $c.upscaler = 'taa' } else { $used = $false } }
+                'VICTORY_UPSCALER' { if ($c.upscaler -eq 'pcfsr') { } elseif ($v -eq '7') { $c.upscaler = 'fsr' } elseif ($v -eq '6') { $c.upscaler = 'taa' } else { $used = $false } }
                 'VICTORY_AMBIENT' { $d = ConvertFrom-Tenths $v 0.0 1.5; if ($null -ne $d) { $c.ambient = $d } else { $used = $false } }
                 'VICTORY_AMBIENT_HOLD' { if ($v -eq '0') { $c.ambientHold = $false } else { $used = $false } }
                 'VICTORY_EVICT' { if ($v -eq '0') { $c.evict = $false } elseif ($v -eq '1') { $c.evict = $true } else { $used = $false } }
@@ -150,7 +155,7 @@ function Read-Choices([string]$Path) {
 
 # The value behind each item of the window's lists, in the lists' order.
 function Get-ListValues {
-    @{ console = 'series-s', 'series-x'; upscaler = 'taa', 'fsr'; texture = 'off', 'auto', '1024', '512'
+    @{ console = 'series-s', 'series-x'; upscaler = 'taa', 'pcfsr', 'fsr'; texture = 'off', 'auto', '1024', '512'
        mouse = 'stick', 'device', 'both', 'off'; sizes = '(none)', '1280x720', '1920x1080', '2560x1440' }
 }
 
@@ -207,28 +212,32 @@ function New-SettingsForm {
     $f.Text = 'VIctory settings'
     $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false; $f.MinimizeBox = $true
     $f.StartPosition = 'CenterScreen'; $f.ShowInTaskbar = $true
-    $f.ClientSize = New-Size 600 643
+    $f.ClientSize = New-Size 600 693
     $script:LeonidaTip = New-Object System.Windows.Forms.ToolTip
     $script:LeonidaTip.AutoPopDelay = 20000; $script:LeonidaTip.InitialDelay = 400
     $mono = New-Object System.Drawing.Font('Consolas', 9)
 
     # Picture
-    $g = New-Group $f 'Picture' 6 197; $y = 18
+    $g = New-Group $f 'Picture' 6 247; $y = 18
     $ui.console = New-Combo 'Series S (default)', 'Series X'
     $ui.consoleHint = Add-Row $g $y 'Console profile' $ui.console 'Series S fits this PC' 'Series S fits 32 GB of RAM and a 16 GB card. Series X took 40-46 GB of memory in the AMD fork''s measurements.'; $y += 25
-    $ui.upscaler = New-Combo "The title's TAA (default)", 'Console FSR'
-    $ui.upscalerHint = Add-Row $g $y 'Upscaler' $ui.upscaler 'FSR: dark grid while turning' 'Series S only. The title''s own TAA stays sharp; the console build of FSR goes dark with a fine grid while the camera turns (VICTORY_UPSCALER 6 or 7).'; $y += 25
+    $ui.upscaler = New-Combo "The title's TAA (default)", 'AMD FSR 4 (PC SDK)', 'Console FSR'
+    $ui.upscalerHint = Add-Row $g $y 'Upscaler' $ui.upscaler 'FSR 4: AMD''s DLLs; console FSR: grid' 'Series S only. The title''s own TAA stays sharp; the console build of FSR goes dark with a fine grid while the camera turns (VICTORY_UPSCALER 6 or 7).'; $y += 25
+    $ui.frameGen = Add-Check $g $y 'Frame generation (FSR 3)' 'about twice the frames shown; AFMF off' 'AMD''s FSR 3 frame generation on the title''s frames, fed by its motion and depth (-FrameGen; uses AMD FSR 4 for the upscale). Needs AMD''s DLLs in D:\LEONIDA\fidelityfx. Turn the driver''s AFMF off with it.'; $y += 25
     $ui.rayTracing = Add-Check $g $y 'Ray-traced indirect light' 'about a third slower' 'The title''s ray-traced indirect light: lit interiors, about a third slower (-RayTracing).'; $y += 25
     $ui.windowMax = New-Combo (Get-ListValues).sizes -Editable
     $ui.windowHint = Add-Row $g $y 'Window size limit' $ui.windowMax '(none): the title''s own size' 'The largest size the game window takes (-WindowMax). Pick one or type WIDTHxHEIGHT, e.g. 1600x900.'; $y += 25
     $ui.fullscreen = Add-Check $g $y 'Borderless full screen' 'for the driver''s frame generation (AFMF)' 'The window loses its frame and takes the whole monitor a few seconds after it appears (-Fullscreen). The AMD driver''s frame generation (AFMF) wants full screen; add victory.exe (cool_fox-main\target\lean) to the driver''s software, not the title''s exe.'; $y += 25
+    $ui.fpsCap = New-Object System.Windows.Forms.NumericUpDown
+    $ui.fpsCap.Minimum = 0; $ui.fpsCap.Maximum = 60; $ui.fpsCap.Increment = 1; $ui.fpsCap.DecimalPlaces = 0
+    [void](Add-Row $g $y 'Frame rate cap' $ui.fpsCap '0: none; for frame generation' 'Frames begin at most this many times a second (-FpsCap, VICTORY_FPS_CAP). A frame generator outside the game (Lossless Scaling, AFMF) works best from an even rate: set it a little under what the place gives, e.g. 12-13 in the open world. 0: the title''s own 30.'); $y += 25
     $ui.ambient = New-Object System.Windows.Forms.NumericUpDown
     $ui.ambient.Minimum = 0; $ui.ambient.Maximum = 1.5; $ui.ambient.Increment = 0.1; $ui.ambient.DecimalPlaces = 1
     [void](Add-Row $g $y 'Indoor light strength' $ui.ambient '0.0-1.5; higher = brighter rooms' 'Without ray tracing a room''s light is estimated from what the picture shows; this is how strongly (VICTORY_AMBIENT, default 0.8).'); $y += 25
     $ui.ambientHold = Add-Check $g $y 'Hold light when the window leaves the view' 'no black wall as you turn' 'Keeps the light that left the picture for some seconds, so turning from a window to a wall does not go black (VICTORY_AMBIENT_HOLD; off = 0).'
 
     # Speed and memory
-    $g = New-Group $f 'Speed and memory' 207 147; $y = 18
+    $g = New-Group $f 'Speed and memory' 257 147; $y = 18
     $ui.build = New-Combo 'lean (fastest, default)', 'zen2 (diagnostics)'
     $ui.buildNames = [System.Collections.ArrayList]@('lean', 'zen2')
     [void](Add-Row $g $y 'Build' $ui.build 'lean is 1-2 fps faster' 'lean: the fastest build (default). zen2: the same code with diagnostics (counters, timers, frame account), 1-2 fps slower (-Build).'); $y += 25
@@ -239,7 +248,7 @@ function New-SettingsForm {
     $ui.pinSubmit = Add-Check $g $y 'Pin the submitting thread to its own core' 'core 7; gain not proven' 'Keeps VIctory''s submitting thread on physical core 7, where the title pins none of its threads (-PinSubmit). Not shown to help.'
 
     # Mouse and keyboard
-    $g = New-Group $f 'Mouse and keyboard' 358 97; $y = 18
+    $g = New-Group $f 'Mouse and keyboard' 408 97; $y = 18
     $ui.mouse = New-Combo 'stick (default)', 'device', 'both', 'off'
     [void](Add-Row $g $y 'Mouse mode' $ui.mouse 'stick: mouse = right stick; F8 frees it' 'stick: the mouse moves the right stick; device: the game sees a mouse; both; off: no mouse (VICTORY_MOUSE).'); $y += 25
     $sensTip = 'How far the view turns for a move of the mouse, 0.2-5.0 (VICTORY_MOUSE_SENS, default 1.0).'
@@ -253,7 +262,7 @@ function New-SettingsForm {
     $ui.invertY = Add-Check $g $y 'Invert mouse Y' 'mouse up looks down' 'Moving the mouse up looks down (VICTORY_MOUSE_INVERT_Y).'
 
     # Advanced
-    $g = New-Group $f 'Advanced' 459 101; $y = 18
+    $g = New-Group $f 'Advanced' 509 101; $y = 18
     $ui.plain = Add-Check $g $y 'Safe mode (recent additions off)' 'tells whether a fault is new' 'Turns off what was added on 2026-11-27 (soft views, renderer ports, the upscaler line, light hold, texture eviction): the settings of 2026-11-26 with the same binary (-Plain).'; $y += 25
     $extraTip = 'Any other switch, one VICTORY_NAME=value per line. NAME= with nothing after = takes one of play.ps1''s defaults away. Lines starting with # are skipped.'
     [void](Add-Label $g 'Extra switches' 12 $y 150 $extraTip)
@@ -269,9 +278,9 @@ function New-SettingsForm {
     # The command these choices give, and the buttons
     $ui.command = New-Object System.Windows.Forms.TextBox
     $ui.command.ReadOnly = $true; $ui.command.Multiline = $true; $ui.command.WordWrap = $true; $ui.command.Font = $mono
-    [void](Add-Control $f $ui.command 10 566 580 34 'The play.ps1 command these choices give (Play runs it).')
+    [void](Add-Control $f $ui.command 10 616 580 34 'The play.ps1 command these choices give (Play runs it).')
     $ui.status = New-Object System.Windows.Forms.Label
-    $ui.status.AutoEllipsis = $true; $ui.status.Location = New-Point 10 611; $ui.status.Size = New-Size 120 17
+    $ui.status.AutoEllipsis = $true; $ui.status.Location = New-Point 10 661; $ui.status.Size = New-Size 120 17
     $f.Controls.Add($ui.status)
     $x = 136
     foreach ($b in @(@('play', 'Play', 80, 'Saves, closes this window and starts play.ps1 in a new window.'),
@@ -281,7 +290,7 @@ function New-SettingsForm {
                      @('close', 'Close', 80, 'Closes without saving.'))) {
         $btn = New-Object System.Windows.Forms.Button
         $btn.Text = $b[1]; $btn.UseVisualStyleBackColor = $true
-        $ui[$b[0]] = Add-Control $f $btn $x 606 $b[2] 27 $b[3]
+        $ui[$b[0]] = Add-Control $f $btn $x 656 $b[2] 27 $b[3]
         $x += $b[2] + 6
     }
     $f.AcceptButton = $ui.play
@@ -291,8 +300,8 @@ function New-SettingsForm {
 
     $changed = { Update-Command }
     foreach ($k in 'console', 'upscaler', 'build', 'textureMax', 'mouse') { $ui[$k].Add_SelectedIndexChanged($changed) }
-    foreach ($k in 'rayTracing', 'fullscreen', 'ambientHold', 'evict', 'wcNoBack', 'pinSubmit', 'plain', 'invertY') { $ui[$k].Add_CheckedChanged($changed) }
-    $ui.windowMax.Add_TextChanged($changed); $ui.ambient.Add_ValueChanged($changed); $ui.extra.Add_TextChanged($changed)
+    foreach ($k in 'rayTracing', 'frameGen', 'fullscreen', 'ambientHold', 'evict', 'wcNoBack', 'pinSubmit', 'plain', 'invertY') { $ui[$k].Add_CheckedChanged($changed) }
+    $ui.windowMax.Add_TextChanged($changed); $ui.ambient.Add_ValueChanged($changed); $ui.fpsCap.Add_ValueChanged($changed); $ui.extra.Add_TextChanged($changed)
     $ui.sens.Add_ValueChanged({ $script:LeonidaUi.sensValue.Text = Format-Tenths ($script:LeonidaUi.sens.Value / 10.0); Update-Command })
     $ui.play.Add_Click({ Invoke-Guarded { Invoke-Play } })
     $ui.save.Add_Click({ Invoke-Guarded { if (Save-FromForm) { Set-Status "Saved." } } })
@@ -318,6 +327,7 @@ function Set-FormValuesNow($Choices) {
     $ui = $script:LeonidaUi; $lists = Get-ListValues
     $ui.console.SelectedIndex = [math]::Max(0, [array]::IndexOf($lists.console, "$($Choices.console)"))
     $ui.upscaler.SelectedIndex = [math]::Max(0, [array]::IndexOf($lists.upscaler, "$($Choices.upscaler)"))
+    $ui.frameGen.Checked = [bool]$Choices.frameGen
     $ui.rayTracing.Checked = [bool]$Choices.rayTracing
     $ui.windowMax.Text = if ($Choices.windowMax) { "$($Choices.windowMax)" } else { '(none)' }
     $i = $ui.buildNames.IndexOf("$($Choices.build)")
@@ -325,6 +335,7 @@ function Set-FormValuesNow($Choices) {
     $ui.build.SelectedIndex = $i
     $ui.ambient.Value = [decimal][math]::Min(1.5, [math]::Max(0.0, [double]$Choices.ambient))
     $ui.ambientHold.Checked = [bool]$Choices.ambientHold
+    $ui.fpsCap.Value = [decimal][math]::Min(60, [math]::Max(0, [double]$Choices.fpsCap))
     $ui.evict.Checked = [bool]$Choices.evict
     $ui.wcNoBack.Checked = [bool]$Choices.wcNoBack
     $ui.textureMax.SelectedIndex = [math]::Max(0, [array]::IndexOf($lists.texture,"$($Choices.textureMax)"))
@@ -344,9 +355,10 @@ function Get-FormValues {
     if ($size -eq '(none)') { $size = '' }
     [ordered]@{
         console = $lists.console[$ui.console.SelectedIndex]
-        upscaler = $lists.upscaler[$ui.upscaler.SelectedIndex]
+        upscaler = $lists.upscaler[$ui.upscaler.SelectedIndex]; frameGen = $ui.frameGen.Checked
         rayTracing = $ui.rayTracing.Checked; windowMax = $size
         build = $ui.buildNames[$ui.build.SelectedIndex]
+        fpsCap = [double]$ui.fpsCap.Value
         ambient = [double]$ui.ambient.Value; ambientHold = $ui.ambientHold.Checked; evict = $ui.evict.Checked; wcNoBack = $ui.wcNoBack.Checked
         textureMax = $lists.texture[$ui.textureMax.SelectedIndex]
         pinSubmit = $ui.pinSubmit.Checked; plain = $ui.plain.Checked; fullscreen = $ui.fullscreen.Checked
@@ -367,6 +379,7 @@ function Update-Command {
     if ($script:LeonidaLoading) { return }
     $c = Get-FormValues
     $ui.upscaler.Enabled = $c.console -eq 'series-s' -and -not $c.plain
+    $ui.frameGen.Enabled = $c.console -eq 'series-s'
     $ui.ambientHold.Enabled = -not $c.plain; $ui.evict.Enabled = -not $c.plain; $ui.wcNoBack.Enabled = -not $c.plain
     $errors = Test-Choices $c
     $badSize = $c.windowMax -and $c.windowMax -notmatch '^\d{2,5}x\d{2,5}$'

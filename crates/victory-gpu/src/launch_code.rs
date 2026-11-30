@@ -5,11 +5,12 @@
 //
 //     dxc -nologo -T as_6_6 -E main -Fo launch.dxil launch.hlsl
 //
-// The build that was tested (2026-11-28, on an RX 6900 XT) is Kelvaroq 0041's own, as its patch
-// gives it: 4,384 bytes, compiled by dxc 10.0.26100.0. An amplification shader, shader model 6.6,
-// DXIL 1.6; no shader feature flags (SFI0 is zero: no wave operations, no 64-bit types), no wave
-// size asked (PSV0: lanes 0 to 0xffffffff), one thread a group, a payload of four bytes, and `b0`,
-// `t0` (raw) and `u0` (raw) in space 9.
+// The build that was tested (2026-11-29, on an RX 6900 XT): `launch.hlsl` as it stands, compiled
+// by the Windows SDK 10.0.22621.0's dxc, 4,376 bytes. (Kelvaroq 0041's own build, 4,384 bytes,
+// bounds an over-limit record to 65,535 groups instead of running it empty.) An amplification
+// shader, shader model 6.6, DXIL 1.6; no shader feature flags (SFI0 is zero: no wave operations,
+// no 64-bit types), no wave size asked (PSV0: lanes 0 to 0xffffffff), one thread a group, a
+// payload of four bytes, and `b0`, `t0` (raw) and `u0` (raw) in space 9.
 // (Plain comments, not inner doc comments, and nothing but `std`: `victory-shader`'s test of the
 // stage includes this file.) Without the file `VICTORY_MESH_LAUNCH` stays off (`launch::payload`)
 // and the tests that run the stage on the card leave themselves out.
@@ -38,5 +39,5 @@ pub(crate) fn code() -> &'static [u8] {
 pub(crate) fn tested() -> bool {
     let bytes = code();
     let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
-    bytes.len() == 4384 && hash == 0x0943_9a92_0b36_8789
+    bytes.len() == 4376 && hash == 0x42be_9658_6342_9fba
 }

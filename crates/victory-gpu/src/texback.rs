@@ -26,8 +26,20 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
 
+// (Local, 2026-11-30, from nv c8f08560) For tests: the kinds copied back on
+// this thread, whatever the environment says.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_KINDS: std::cell::Cell<Option<&'static [(u64, u32, u32)]>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
+    #[cfg(test)]
+    if let Some(kinds) = TEST_KINDS.get() {
+        return kinds;
+    }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
         const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
@@ -138,6 +150,11 @@ impl Target {
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+
+    /// (Local, 2026-11-30, from nv c8f08560) Whether its ticket is still
+    /// valid: the texture's memory was not reused or remapped since it was
+    /// made. A stale one is made anew at the texture's next write in the list.
+    pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
 }
 
 /// The readback resources and the allocation the pixels belong to.

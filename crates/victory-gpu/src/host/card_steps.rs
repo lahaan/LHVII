@@ -158,6 +158,15 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         });
                     }
                 }
+                // (Local, 2026-11-30, from nv 1da999c4) And its textures copied
+                // back (`crate::texback`): they reach title memory when the
+                // flight lands, so no host copy holds them before.
+                out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
+                    shadow: None,
+                    from,
+                    to,
+                    copy: false,
+                }));
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
@@ -1151,6 +1160,34 @@ mod tests {
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
         assert!(holder(&writers, 104, 120).is_err());
+    }
+
+    /// (Local, 2026-11-30, from nv 1da999c4) A flight's textures copied back
+    /// reach title memory only when it lands: what it writes names them with
+    /// no host copy, so a step over those bytes is not served from one.
+    #[test]
+    fn a_flights_textures_copied_back_are_in_no_host_copy() {
+        let items = [Late::Run(Flight {
+            number: 1,
+            fence: 1,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            own: None,
+            texture_back_ranges: vec![(0x2000, 0x3000)],
+        })];
+        let active = writers(&items);
+        assert!(active.iter().any(|w| w.shadow.is_none() && (w.from, w.to) == (0x2000, 0x3000) && !w.copy));
+        assert_eq!(
+            holder(&active, 0x2f00, 0x3100).err(),
+            Some("a read-back or a value behind a flight is written there")
+        );
+        // Bytes beside it are not refused for that reason.
+        assert_ne!(
+            holder(&active, 0x3000, 0x3100).err(),
+            Some("a read-back or a value behind a flight is written there")
+        );
     }
 
     /// Reads are all before writes, between two buffers and within one, and

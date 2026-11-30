@@ -1,7 +1,7 @@
-// (Ours, 2026-11-28: the bytes in `launch_code.rs` are Kelvaroq's, compiled from this source
-// as it stands below; only this note is added. One difference from our clamp: a record over
-// 65,535 groups is bounded to 65,535 here, where `indirect.rs` runs it empty (a9c2e99); see
-// `launch.rs`.)
+// (From Kelvaroq's patch 0041. Ours, 2026-11-29: a record over 65,535 groups in x runs empty,
+// as `indirect.rs`'s clamp runs it, not 65,535 groups: such a record is a slot the title never
+// filled. The compiled code is not kept in the repository: `launch_code.rs` says where it is
+// read from and how it is made.)
 //
 // The launch of one mesh draw by the card (`launch.rs`): an amplification
 // shader of ours in front of every translated mesh shader. It reads the
@@ -10,9 +10,9 @@
 // way, and launches the mesh groups. Nothing runs between the draws: no
 // pass of ours, no wait for every earlier shader write.
 //
-// Compiled with the Windows SDK's dxc (signed by its dxil.dll) and kept as
-// bytes in `launch_code.rs`, which says how; a test in `pipeline::host`
-// runs those bytes on the card and checks they do what this source says.
+// Compiled with the Windows SDK's dxc (signed by its dxil.dll); a test in
+// `pipeline::host` runs the compiled code on the card and checks it does what
+// this source says.
 
 // The payload every translated mesh shader declares and never reads
 // (`victory_shader::emit::MESH_PAYLOAD_BYTES`, 4 bytes).
@@ -45,7 +45,9 @@ void main() {
         g = uint3(min(direct, 65535u), 1u, 1u);
     } else {
         uint3 asked = record.Load3(0);
-        g = uint3(min(asked.x, 65535u), min(asked.y, 1u), min(asked.z, 1u));
+        // Over the host's limit in x: a slot the title never filled (all
+        // ones, or garbage), which the clamp runs empty; so does this.
+        g = asked.x > 65535u ? uint3(0, 0, 0) : uint3(asked.x, min(asked.y, 1u), min(asked.z, 1u));
         uint cost = g.x * g.y * g.z * 128u;
         // As the clamp charges one record: a record that does not fit whole
         // runs empty and takes the rest of the budget.

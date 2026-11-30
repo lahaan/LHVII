@@ -751,7 +751,7 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc.size.saturating_sub(at) >= 8 {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -762,10 +762,17 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        // (Local, 2026-11-30, from nv 450e25b8, after Marvisak#2301) A
+        // subobject that runs past the stream is not read.
+        if at.checked_add(size).is_none_or(|end| end > desc.size) {
+            tracing::warn!(kind, at, size, stream = desc.size, "truncated pipeline subobject; the rest is ignored");
+            break;
+        }
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: a shader subobject has its bytecode at +8 (the stream
+            // may put it on any address: read, not referenced; nv 450e25b8).
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
@@ -988,5 +995,37 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    /// (Local, 2026-11-30, from nv 450e25b8) A stream on an address that is
+    /// not 8-byte aligned yields its shaders (the bytecode is read, not
+    /// referenced), and a shader subobject cut short by the stream's end is
+    /// not read past it.
+    #[test]
+    fn unaligned_and_truncated_streams_are_read_within_them() {
+        let vs = [1u8, 2, 3, 4];
+        let mut backing = [0u64; 5];
+        // SAFETY: `backing` is 40 contiguous bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), size_of_val(&backing)) };
+        let stream = &mut bytes[1..25];
+        assert_ne!(stream.as_ptr() as usize % 8, 0);
+        stream[0..4].copy_from_slice(&1u32.to_le_bytes());
+        stream[8..16].copy_from_slice(&(vs.as_ptr() as usize).to_le_bytes());
+        stream[16..24].copy_from_slice(&vs.len().to_le_bytes());
+        let release = |p: This| slot::<extern "system" fn(This) -> u32>(p, 0x10)(p);
+        let mut p = std::ptr::null();
+        let desc = StreamDesc { size: stream.len(), stream: stream.as_ptr() };
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(shaders(p), [("vertex", vs.to_vec())]);
+        assert_eq!(release(p), 0);
+        // The same subobject in 16 bytes: its bytecode would lie past the end.
+        let mut short = [0u8; 16];
+        short[0..4].copy_from_slice(&1u32.to_le_bytes());
+        short[8..16].copy_from_slice(&(vs.as_ptr() as usize).to_le_bytes());
+        let desc = StreamDesc { size: short.len(), stream: short.as_ptr() };
+        let mut q = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q), S_OK);
+        assert!(shaders(q).is_empty());
+        assert_eq!(release(q), 0);
     }
 }

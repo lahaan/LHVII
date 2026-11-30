@@ -87,6 +87,9 @@ pub(crate) struct Host {
     /// A ring of depth views, used as `rtvs`.
     dsvs: ID3D12DescriptorHeap,
     dsv_size: u32,
+    /// (Local port, 2026-11-30, of nv 65e275c9) The starts of `rtvs` and `dsvs`, asked once
+    /// ([`Host::rtv`], [`Host::dsv`]).
+    target_starts: [usize; 2],
     next_dsv: AtomicU32,
     /// With `VICTORY_D3D12_DEBUG` set (diagnostics builds): the debug
     /// layer's messages.
@@ -482,6 +485,11 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+    }
+    // (Local port, 2026-11-30, of nv 924911fb) The lists' pooled copy sources
+    // as well, and all of them while the pool is off.
+    if crate::residency::pressured() || !upload_pool::on() {
+        upload_pool::trim();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -1007,6 +1015,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        let target_starts = [rtvs.GetCPUDescriptorHandleForHeapStart().ptr, dsvs.GetCPUDescriptorHandleForHeapStart().ptr];
         Ok(Host {
             device,
             queue,
@@ -1017,6 +1026,7 @@ fn create() -> windows::core::Result<Host> {
             rtv_size,
             dsvs,
             dsv_size,
+            target_starts,
             next_dsv: AtomicU32::new(0),
             messages,
             next_rtv: AtomicU32::new(0),
@@ -1029,6 +1039,13 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// (Local, 2026-11-29) The queue a swap chain presents behind, for the
+    /// test of frame generation's proxy (`crate::framegen`).
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -1290,6 +1307,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (Local port, 2026-11-30, of nv 65e275c9) Set (under `twins`' lock) before a twin is
+    /// noted in `twins`; cleared by [`HostList::twins_written`] when it finds none there: false
+    /// means none, which `twins_written` sees without the lock.
+    has_twins: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     /// (Taken when first needed and given back at the list's reset:
@@ -1319,6 +1340,11 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// (Local port, 2026-11-30, of nv 0a55f7f2) Closed with
+    /// `VICTORY_COMING_AT_SUBMIT=1`: the heap passes begun by then
+    /// ([`aside::begun`]), waited for when the list is submitted
+    /// ([`coming_due`]); 0: none.
+    coming_seq: std::sync::atomic::AtomicU64,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -2138,12 +2164,13 @@ fn spare_most() -> u64 {
     })
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
-fn trim_spare_chunks() {
+/// Drops spare scratch chunks kept idle when host memory is pressured; the
+/// bytes freed (local, 2026-11-30, for `upload_pool::free_all_spares`).
+fn trim_spare_chunks() -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
-            return;
+            return 0;
         }
         spare.bytes = 0;
         std::mem::take(&mut spare.kept)
@@ -2155,6 +2182,15 @@ fn trim_spare_chunks() {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
+    bytes
+}
+
+/// (Local, 2026-11-30, for `victory-hle`'s `xmem`: nv b03c8817) Frees every
+/// spare the host keeps that no list holds (scratch chunks, pooled copy
+/// sources): the bytes freed. For a memory commit Windows refused, tried
+/// again after this.
+pub fn free_spares() -> u64 {
+    upload_pool::free_all_spares()
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -2462,6 +2498,11 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// (Local port, 2026-11-30, of nv 924911fb) Copy sources from
+    /// [`HostList::upload`]'s pool (`VICTORY_UPLOAD_POOL=1`): the buffer, its
+    /// size class, whether it is a shared buffer. Given back to the pool when
+    /// the list is reset.
+    pooled: Vec<(Chunk, u64, bool)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2527,6 +2568,7 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
+        upload_pool::give(std::mem::take(&mut self.pooled));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -2872,8 +2914,10 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it. (2026-11-30, nv
+    /// 8c8c9a56: the line holds a reference to it, for the title may release
+    /// it before the signal; its address was read after it was freed.)
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -3326,6 +3370,9 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        // (Local, 2026-11-30, from nv 1da999c4) And the textures it copies
+        // back into title memory when it has run (`crate::texback`).
+        written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -3374,7 +3421,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(crate::fence::FenceRef::retain(fence as crate::object::This), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -3453,6 +3500,61 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// (Local, 2026-11-30, from nv e80187fd, Steenax6/VIctory-NVID 20315a5)
+/// Whether flights that may write pages land before the pages are remapped
+/// ([`land_before_remap`]; `VICTORY_LAND_BEFORE_REMAP=0`: not, as before: the
+/// remap is made at once and such a flight lands behind it).
+fn lands_before_remap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BEFORE_REMAP").is_none_or(|v| v != "0"))
+}
+
+/// (Local, 2026-11-30) Since the start: page remaps that waited for flights
+/// which may write their pages ([`land_before_remap`]).
+pub(crate) static REMAPS_LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (Local, 2026-11-30, from nv e80187fd, Steenax6/VIctory-NVID 20315a5) Title
+/// memory `[address, address + len)` is about to show other physical pages
+/// (a queue's page-mapping copy, which the console runs behind the work sent
+/// before it). Flights in the air ([`late`]) whose shaders may write that
+/// memory land first, so that what they wrote goes to the pages it was
+/// written to; landed after the remap, it went into the pages mapped in their
+/// place (another resource's, which the title shows at other addresses too).
+/// With the relay, only until no flight that may write there is in the air
+/// or being landed; without it everything in the air is settled, as at a
+/// present. Nothing in the air there: nothing is waited for.
+///
+/// From a thread of the title's that holds none of our locks, as
+/// [`settle_for_fence`] is; never from the thread that lands flights, which it
+/// waits for.
+pub(crate) fn land_before_remap(address: u64, len: u64) {
+    if !late() || len == 0 || !lands_before_remap() {
+        return;
+    }
+    let (from, to) = (address as usize, address.saturating_add(len) as usize);
+    let pending = {
+        let line = line();
+        line.settling || touches(&line.written, from, to)
+    };
+    if !pending {
+        return;
+    }
+    let n = REMAPS_LANDED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(
+            so_far = n,
+            address = format_args!("{address:#x}"),
+            len,
+            "a page remap waits for flights that may write its pages (VICTORY_LAND_BEFORE_REMAP=0: not)"
+        );
+    }
+    if relay() {
+        relay_wait(WHY_SYNC, |line| !line.settling && !touches(&line.written, from, to));
+    } else {
+        settle_now(WHY_SYNC);
+    }
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -3965,6 +4067,9 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
+// (Local port, 2026-11-30, of nv 924911fb, `VICTORY_UPLOAD_POOL`) The copy
+// sources of lists, pooled.
+mod upload_pool;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -4366,6 +4471,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                has_twins: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 _allocator: allocators::Live::new(),
                 pipelines,
@@ -4376,6 +4482,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                coming_seq: std::sync::atomic::AtomicU64::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -5280,7 +5387,7 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::set(fence.as_this(), value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -5509,6 +5616,9 @@ impl Host {
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            // (Local port, 2026-11-30, `VICTORY_COMING_AT_SUBMIT`) The cut
+            // goes by the steps, refreshes among them.
+            coming_due(&runs);
             card_steps::cut_for(&runs)
         } {
             match split(lists, order, cut) {
@@ -5775,7 +5885,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
                 }
             }
             if last > 0 {
@@ -5857,6 +5967,9 @@ impl Host {
         heaps: u64,
         may_aside: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // (Local port, 2026-11-30, of nv 0a55f7f2) Before anything looks at
+        // the lists' steps, and ahead of the submission lock.
+        coming_due(runs);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6530,7 +6643,12 @@ impl Host {
         // SAFETY: a slot of our heap and a live resource, or none with a
         // description (a typed null view).
         unsafe {
-            let mut handle = self.rtvs.GetCPUDescriptorHandleForHeapStart();
+            // (Local port, 2026-11-30, of nv 65e275c9, `VICTORY_DRAW_LEAN`) The start kept.
+            let mut handle = if crate::draw::draw_lean() {
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.target_starts[0] }
+            } else {
+                self.rtvs.GetCPUDescriptorHandleForHeapStart()
+            };
             handle.ptr += (slot * self.rtv_size) as usize;
             self.device
                 .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
@@ -6547,7 +6665,12 @@ impl Host {
         let slot = target_slot(1, &self.next_dsv);
         // SAFETY: a slot of our heap and a live resource.
         unsafe {
-            let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
+            // (Local port, 2026-11-30, of nv 65e275c9, `VICTORY_DRAW_LEAN`) The start kept.
+            let mut handle = if crate::draw::draw_lean() {
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.target_starts[1] }
+            } else {
+                self.dsvs.GetCPUDescriptorHandleForHeapStart()
+            };
             handle.ptr += (slot * self.dsv_size) as usize;
             self.device
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
@@ -6711,7 +6834,15 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        // (Local port, 2026-11-30, of nv 0a55f7f2) With
+        // `VICTORY_COMING_AT_SUBMIT=1` the pass beside the recording is waited
+        // for at the submission ([`coming_due`]), not here on the title's
+        // recording thread inside its Close: every pass begun by now.
+        if coming_at_submit() {
+            self.coming_seq.store(aside::begun(), Ordering::Relaxed);
+        } else {
+            self.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6738,7 +6869,15 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
     }
 
-    /// The refreshes that were still to come are put among the steps.
+    /// (Local, 2026-11-30, for `VICTORY_COMING_AT_SUBMIT`) Whether refreshes
+    /// of a pass are still to come for the list's steps.
+    pub(crate) fn coming_pending(&self) -> bool {
+        self.coming.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// The refreshes that were still to come are put among the steps: at the
+    /// list's close, or with `VICTORY_COMING_AT_SUBMIT=1` when it is submitted
+    /// ([`coming_due`]).
     fn take_coming(&self) {
         let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
@@ -6832,7 +6971,16 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
-        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // (Local port, 2026-11-30, of nv 0a55f7f2) With
+        // `VICTORY_COMING_AT_SUBMIT=1` a list closed and never submitted may
+        // still have its pass under way: done before the list is used again.
+        let coming = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((_, coming)) = coming
+            && coming_at_submit()
+        {
+            coming.wait();
+        }
+        self.coming_seq.store(0, Ordering::Relaxed);
         {
             // (Local, 2026-11-27: the two sets keep their room over the
             // reset; they grew again from nothing in every list of every
@@ -6942,8 +7090,10 @@ impl HostList {
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
-    /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    /// host copy (colour twins) and for the copies between the two; also for
+    /// frame generation's inputs (`crate::framegen`), held past their title
+    /// resources.
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -6999,6 +7149,8 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        // (Local port, 2026-11-30, of nv 65e275c9) Before the twin is noted, under the lock.
+        self.has_twins.store(true, Ordering::Relaxed);
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| TwinUse {
@@ -7135,11 +7287,34 @@ impl HostList {
             return;
         }
         let mut deferred = self.deferred();
-        if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
-            && let Some(target) = crate::texback::Target::new(resource)
-        {
-            deferred.back_wanted.push(target);
+        // (Local, 2026-11-30, from nv c8f08560, spk-c's fxceless#1376) One
+        // entry per texture, but a target whose ticket went stale (the title
+        // reused or remapped the memory it tiles into, `texback::replaced`)
+        // is made anew: kept, the read-back was dropped at landing, and the
+        // title read nothing back (the ocean's height map).
+        match deferred.back_wanted.iter_mut().find(|target| target.owner() == resource as usize) {
+            Some(entry) if !entry.fresh() => {
+                if let Some(target) = crate::texback::Target::new(resource) {
+                    *entry = target;
+                }
+            }
+            Some(_) => {}
+            None => deferred.back_wanted.extend(crate::texback::Target::new(resource)),
         }
+    }
+
+    /// (Local, 2026-11-30, from nv c8f08560) For tests: whether the list
+    /// wants a read-back of `resource` whose ticket is still valid.
+    #[cfg(test)]
+    pub(crate) fn back_wanted_fresh(&self, resource: crate::object::This) -> bool {
+        self.deferred().back_wanted.iter().any(|t| t.owner() == resource as usize && t.fresh())
+    }
+
+    /// (Local, 2026-11-30, from nv c8f08560) For tests: the texture
+    /// read-backs the list recorded when it closed.
+    #[cfg(test)]
+    pub(crate) fn texture_back_count(&self) -> usize {
+        self.deferred().texture_backs.len()
     }
 
     /// Before the list closes: the textures its shaders wrote that are copied
@@ -7158,7 +7333,16 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        // (Local port, 2026-11-30, of nv 65e275c9, `VICTORY_DRAW_LEAN`) A list with no twins
+        // (most) takes no lock per draw; one emptied by its reset is seen so again here.
+        let lean = crate::draw::draw_lean();
+        if lean && !self.has_twins.load(Ordering::Relaxed) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if lean && twins.is_empty() {
+            self.has_twins.store(false, Ordering::Relaxed);
+        }
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
@@ -7319,6 +7503,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pooled.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -7359,7 +7544,12 @@ impl HostList {
                 return;
             }
             deferred.kept.push(pso.clone().into());
-            deferred.kept.push(root.clone().into());
+            // (Local port, 2026-11-30, of nv 815f58ce, `VICTORY_DRAW_LEAN`) A root signature
+            // pipelines share is kept once, not once per pipeline: the runtime gives one
+            // object for one layout's bytes (`pipeline::host` test `root_signatures_of_one_layout_are_one`).
+            if !crate::draw::draw_lean() || deferred.bound.insert(root.as_raw() as usize) {
+                deferred.kept.push(root.clone().into());
+            }
         }
         self.used_pipeline(name);
     }
@@ -7478,13 +7668,25 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
+    /// A mapped upload buffer of `size` bytes (or more), alive until the list
+    /// is reset.
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// (Local port, 2026-11-30, of nv 924911fb: with `VICTORY_UPLOAD_POOL=1`
+    /// from a pool by size class, [`upload_pool`]; it may hold what an earlier
+    /// list wrote, so callers write what they copy and copy by offset.)
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let shared = card_steps::stage() > 1;
+        if upload_pool::on() {
+            let class = upload_pool::class(size);
+            let chunk = upload_pool::take(host, shared, class)?;
+            let out = (chunk.buffer.clone(), chunk.data as *mut u8);
+            self.deferred().pooled.push((chunk, class, shared));
+            return Some(out);
+        }
+        upload_pool::COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        let (buffer, data) = if shared { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8135,12 +8337,58 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close; {:.1} ms waited for by \
+         submissions (VICTORY_COMING_AT_SUBMIT=1 waits there instead of at the close: now {})",
         h[0],
         h[1],
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        aside::WAITED_AT_SUBMIT.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        if coming_at_submit() { "on" } else { "off" },
     );
+}
+
+/// (Local port, 2026-11-30, of nv 0a55f7f2, by 101Leafy) Whether the pass
+/// over the heap's views beside a list's recording ([`aside`]) is waited for
+/// when the list is submitted, not at its close (`VICTORY_COMING_AT_SUBMIT=1`;
+/// off by default; in diagnostics builds on and off with `VICTORY_AB`). At the
+/// close the title's recording thread waited inside its Close call: 35.7 ms
+/// a second of the recording threads in a profile here (`take_coming`), some
+/// 2.4 ms a frame of one worker stood still. At the submission the thread
+/// that prepares submissions waits, and only as much as the pass is not done.
+fn coming_at_submit() -> bool {
+    crate::draw::asked_switch!("VICTORY_COMING_AT_SUBMIT") != 0
+}
+
+/// Before `runs` are looked at for their submission: the refreshes of a pass
+/// still to come for one of them are put among its steps, and every pass
+/// begun before one of them was closed is done.
+///
+/// Nothing reads a closed list's refreshes before this (with the switch on
+/// they are not among its steps yet): the line's joining of parts
+/// ([`joinable`], [`blocked_by`]) and its waits ([`will_meet`]) pass over
+/// refreshes; the cut for copies at their place ([`card_steps::cut_for`])
+/// comes behind this in [`Host::execute_parts`]; everything else that goes
+/// through the steps ([`Host::card_steps`], [`stale_under_flights`],
+/// [`declared_writes`], `ask_next::spans`, `upcheck`, the refreshes and
+/// [`HostList::run_deferred`], which names steps by their place) is in
+/// [`Host::submit`], behind this; and an asking made ahead is not made for
+/// a list whose refreshes are still to come (`ask_next::offer`). The
+/// descriptors a pass makes are read by the card only: every list that may
+/// read them was closed after the pass began (one that did not make it found
+/// it made for the frame), so its submission waits for it here, as its close
+/// came after the close that waited before.
+fn coming_due(runs: &[&HostList]) {
+    let passes = runs.iter().map(|l| l.coming_seq.load(Ordering::Relaxed)).max().unwrap_or(0);
+    if passes == 0 && !runs.iter().any(|l| l.coming_pending()) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    aside::wait_done(passes);
+    for list in runs {
+        list.take_coming();
+    }
+    aside::WAITED_AT_SUBMIT.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
@@ -9453,6 +9701,12 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                // (Local port, 2026-11-30, of nv d8ae70b3, with
+                // `VICTORY_UPLOAD_POOL=1`) Refused for want of memory: asked
+                // once more after every spare no list holds is freed.
+                if let Some(again) = upload_pool::again(&e, || self.upload_buffer(size)) {
+                    return again;
+                }
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
@@ -9499,7 +9753,19 @@ struct Presenter {
     presents_tearing: bool,
     /// A refused present was logged.
     present_refused: bool,
+    /// (Local, 2026-11-29, from RAZDA4A-XEN 76b5813) AMD frame generation
+    /// (`VICTORY_FIDELITYFX_FRAMEGEN=1`): `swap_chain` is then its proxy
+    /// ([`crate::framegen`]); `None` otherwise, and with a plain swap chain
+    /// when the proxy was refused.
+    framegen: Option<crate::framegen::Presentation>,
+    /// The swap chain's buffers: [`BUFFERS`], or [`FRAMEGEN_BUFFERS`] for the
+    /// proxy (kept for ResizeBuffers).
+    buffers: u32,
 }
+
+/// The proxy swap chain's buffers (RAZDA4A-XEN's, with which its frame
+/// generation ran).
+pub(crate) const FRAMEGEN_BUFFERS: u32 = 3;
 
 /// (Local, 2026-11-28, from nv 8fc2254, its present path only) Whether a
 /// frame is shown as soon as it is presented, not at the screen's next
@@ -9702,9 +9968,22 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // (Local, 2026-11-30: the second half, for `VICTORY_UPLOAD_POOL`.)
+            let [per_copy, made_pooled, taken_pooled, freed_pooled, again] =
+                [0, 1, 2, 3, 4].map(|i| upload_pool::COUNTS[i].load(Ordering::Relaxed));
             tracing::info!(
-                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
-                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); \
+                 lists' copy sources since the start (VICTORY_UPLOAD_POOL=1 pools them: now {}): {per_copy} made one per copy, \
+                 {made_pooled} made for the pool, {taken_pooled} taken from it, {freed_pooled} freed from it, {again} made once the \
+                 spares were freed, {} MB kept; buffers made since the start: {} upload, {} shared; new memory made resident since \
+                 the start: {} times, {:.1} ms",
+                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed),
+                if upload_pool::on() { "on" } else { "off" },
+                upload_pool::kept_bytes() >> 20,
+                MADE[0].load(Ordering::Relaxed),
+                MADE[2].load(Ordering::Relaxed),
+                RESIDENT[0].load(Ordering::Relaxed),
+                RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0
             );
             crate::tiles::status();
             {
@@ -9839,6 +10118,9 @@ impl Meter {
                     );
                 }
             }
+            // (Local, 2026-11-29) The PC FidelityFX upscaler and frame
+            // generation: nothing unless VICTORY_FSR_PC serves the title.
+            crate::external::line();
         }
         if self.caption.is_none() {
             // The window's own text, read without a message.
@@ -9849,7 +10131,12 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let mut text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // (Local, 2026-11-29) Frames of ours; the proxy shows one generated
+        // frame before each.
+        if crate::framegen::active() {
+            text.push_str(" (FSR 3 frame generation on)");
+        }
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -9942,10 +10229,15 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // (Local, 2026-11-29) Frame generation off and its generator gone
+            // first; the proxy's own frames waited for.
+            if let Some(fg) = &mut p.framegen {
+                fg.resizing();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                    .ResizeBuffers(p.buffers, width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -9992,6 +10284,13 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
+            // (Local, 2026-11-29, as RAZDA4A-XEN 76b5813) With frame generation
+            // the present is recorded into the one plain list and sent with
+            // the queue's lists, never ahead: in a list sent ahead it crashed
+            // a run there freeing objects after 4 minutes. (Local, 2026-11-30)
+            // Sent ahead as a plain present with `VICTORY_FRAMEGEN_AHEAD=1`
+            // (what the proxy reads is held for the flight, `crate::framegen`).
+            let read_now = read_now || (p.framegen.is_some() && !crate::framegen::ahead());
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -10003,6 +10302,9 @@ impl Host {
             } else {
                 None
             };
+            if p.framegen.is_some() {
+                crate::framegen::sent(slot.is_some());
+            }
             let copy = match slot {
                 Some(i) => &p.ahead[i].0,
                 None => &p.copy,
@@ -10136,6 +10438,22 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // (Local, 2026-11-29, from RAZDA4A-XEN 76b5813) Frame generation
+            // reads the last submitted upscale's depth and motion vectors and
+            // the scene plane (the colour without the interface, before it was
+            // composed: two planes only) in this list, before the proxy's
+            // Present inserts the generated frame.
+            let generated = match &mut p.framegen {
+                Some(fg) => {
+                    let hudless = if composed && crate::framegen::pending() {
+                        fg.capture_hudless(&self.device, copy, texture, state, [width, height])
+                    } else {
+                        None
+                    };
+                    fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame, hudless.as_ref())
+                }
+                None => false,
+            };
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10144,7 +10462,11 @@ impl Host {
                     flown
                 }
                 None => {
+                    let waiting = std::time::Instant::now();
                     self.execute(&[copy]);
+                    if p.framegen.is_some() {
+                        crate::framegen::waited(waiting.elapsed());
+                    }
                     0
                 }
             };
@@ -10164,14 +10486,26 @@ impl Host {
             // (Local, 2026-11-28, from nv 8fc2254) Shown at once, with
             // `VICTORY_ALLOW_TEARING` ([`allow_tearing`]).
             let tear = p.presents_tearing && allow_tearing();
-            let shown = p.swap_chain.Present(0, if tear { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            // (Local, 2026-11-29, as RAZDA4A-XEN 76b5813) A frame with a
+            // generated one before it is presented at the next refresh unless
+            // it tears: with no interval the proxy's two frames could replace
+            // each other before either is shown. (Local, 2026-11-30) Or with
+            // `VICTORY_FRAMEGEN_INTERVAL` ([`crate::framegen::interval`]).
+            let generated_interval = if generated { crate::framegen::interval() } else { 0 };
+            let interval = if tear { 0 } else { generated_interval };
+            let presenting = std::time::Instant::now();
+            let mut shown = p.swap_chain.Present(interval, if tear { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             if shown.is_err() && tear {
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                 p.presents_tearing = false;
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                shown = p.swap_chain.Present(generated_interval, DXGI_PRESENT(0));
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (said once)");
+            }
+            if let Some(fg) = &mut p.framegen {
+                crate::framegen::present_took(presenting.elapsed());
+                fg.presented(&p.swap_chain, frame, shown);
             }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
@@ -10201,7 +10535,7 @@ impl Host {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // (Local, 2026-11-28, from nv 8fc2254) A flip-model chain, so it
             // may take the flag where the system has it.
-            let tearing = tearing(&factory);
+            let mut tearing = tearing(&factory);
             if tearing || allow_tearing() {
                 tracing::info!(
                     tearing,
@@ -10222,12 +10556,40 @@ impl Host {
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // (Local, 2026-11-29, from RAZDA4A-XEN 76b5813) With frame
+            // generation on, AMD's proxy swap chain, made again without
+            // tearing if refused with it; a plain one if refused.
+            let mut proxy = None;
+            if crate::framegen::enabled() {
+                let mut proxy_desc = DXGI_SWAP_CHAIN_DESC1 { BufferCount: FRAMEGEN_BUFFERS, ..desc };
+                proxy = crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &proxy_desc);
+                if proxy.is_none() && tearing {
+                    tracing::warn!("FidelityFX frame generation: the proxy swap chain refused tearing; made again without it");
+                    proxy_desc.Flags = 0;
+                    proxy = crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &proxy_desc);
+                    if proxy.is_some() {
+                        tearing = false;
+                    }
+                }
+                if proxy.is_none() {
+                    tracing::warn!("FidelityFX frame generation: presenting through a plain swap chain, without it");
+                }
+            }
+            let (swap_chain, framegen, buffers) = match proxy {
+                Some((swap_chain, framegen)) => (swap_chain, Some(framegen), FRAMEGEN_BUFFERS),
+                None => (
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    None,
+                    BUFFERS,
+                ),
+            };
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            if framegen.is_some() {
+                tracing::info!(width, height, format = format.0, buffers, tearing, "presenting to a window through the frame generation proxy");
+            } else {
+                tracing::info!(width, height, format = format.0, "presenting to a window");
+            }
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -10244,6 +10606,8 @@ impl Host {
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,
+                framegen,
+                buffers,
             })
         }
     }

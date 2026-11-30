@@ -152,7 +152,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
-fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -828,19 +828,35 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        // (Local port, 2026-11-30, of nv 65e275c9, `VICTORY_DRAW_LEAN`) Fewer than 16 (nearly
+        // every call) in place, with the wait for buffers, not in a vector per call.
+        let lean = crate::draw::draw_lean() && barriers.len() < 16;
+        let (mut room, mut n) = ([UAV_BARRIER; 16], 0);
+        let mut host: Vec<Barrier> = Vec::new();
+        for b in barriers.iter().filter_map(|b| host_barrier(list, b)) {
+            if lean {
+                room[n] = b;
+                n += 1;
+            } else {
+                host.push(b);
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            if lean {
+                // (Room for it: at most 15 above.)
+                room[n] = UAV_BARRIER;
+                n += 1;
+            } else {
+                host.push(UAV_BARRIER);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host: &[Barrier] = if lean { &room[..n] } else { &host };
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -1995,16 +2011,33 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        // (Local port, 2026-11-30, of nv 65e275c9, `VICTORY_DRAW_LEAN`) The title's handles as
+        // it passes them, and one range's in place for up to eight (the most a draw has), not
+        // in a vector per call.
+        let lean = crate::draw::draw_lean();
+        let mut room = [0u64; 8];
+        let made: Vec<u64>;
+        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            if lean && count as usize <= room.len() {
+                for (i, h) in room[..count as usize].iter_mut().enumerate() {
+                    *h = first + 128 * i as u64;
+                }
+                &room[..count as usize]
+            } else {
+                made = (0..u64::from(count)).map(|i| first + 128 * i).collect();
+                &made
+            }
+        } else if lean {
+            items(handles, count)
         } else {
-            items(handles, count).to_vec()
+            made = items(handles, count).to_vec();
+            &made
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2796,6 +2829,45 @@ mod tests {
         resolve_queries(list, null, 0, 0, 2, buffer, u64::MAX - 8);
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         for object in [buffer, list, allocator] {
+            assert_eq!(release(object), 0);
+        }
+    }
+
+    /// (Local, 2026-11-30, from nv c8f08560, spk-c's fxceless#1376) A texture
+    /// copied back, written, whose memory the title then reuses (its ticket
+    /// goes stale), and written again in the same list: the second write makes
+    /// the read-back anew. Kept, the stale one was dropped at landing.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_copied_back_written_again_after_its_memory_is_reused_is_read_back() {
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        struct Kinds(Option<&'static [(u64, u32, u32)]>);
+        impl Drop for Kinds {
+            fn drop(&mut self) {
+                crate::texback::TEST_KINDS.set(self.0);
+            }
+        }
+        let _kinds = Kinds(crate::texback::TEST_KINDS.replace(Some(&[(256, 256, 41)])));
+        let null = std::ptr::null();
+        let tex = crate::resource::test_texture_256_r32f();
+        let (_, at, _) = crate::resource::title_texture(tex).expect("a title texture");
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let host = host_list(list).expect("a host list");
+        host.texture_written(tex);
+        assert!(host.back_wanted_fresh(tex), "the write wants a read-back");
+        crate::texback::replaced(at);
+        assert!(!host.back_wanted_fresh(tex), "the reuse put it out");
+        host.texture_written(tex);
+        assert!(host.back_wanted_fresh(tex), "the second write made it anew");
+        host.close();
+        assert_eq!(host.texture_back_count(), 1, "read back once");
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator, tex] {
             assert_eq!(release(object), 0);
         }
     }

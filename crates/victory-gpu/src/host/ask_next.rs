@@ -95,6 +95,12 @@ pub(crate) fn offer(runs: &[&HostList]) {
     if !on() || runs.is_empty() {
         return;
     }
+    // (Local, 2026-11-30) With `VICTORY_COMING_AT_SUBMIT=1` a closed list's
+    // refreshes may still be to come (`super::coming_due`): not asked for
+    // ahead without them; that submission asks for itself.
+    if runs.iter().any(|list| list.coming_pending()) {
+        return;
+    }
     let offered = (token(runs), spans(runs));
     COUNTS[0].fetch_add(1, Relaxed);
     state().offered = Some(offered);

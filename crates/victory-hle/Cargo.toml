@@ -49,6 +49,14 @@ windows-core = { workspace = true, optional = true }
 [dev-dependencies]
 tempfile.workspace = true
 
+# (Local, 2026-11-29) `tests/fidelityfx.rs`: the host objects around the title's upscaling.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows", "dep:windows-core"]

@@ -178,8 +178,9 @@ fn size_line(physical: u64, commit: u64) {
     // The totals at the line before, for "since": let go by the idle sweep
     // (count, bytes), passes without room, uploads again of changed
     // textures, evicted (count, bytes), came back (count, bytes), slots made
-    // due by the requeue sweep, dynamic slots made null.
-    static BEFORE: std::sync::Mutex<[u64; 10]> = std::sync::Mutex::new([0; 10]);
+    // due by the requeue sweep, dynamic slots made null; (2026-11-30) picks
+    // given up as a slot picked by index shows them.
+    static BEFORE: std::sync::Mutex<[u64; 11]> = std::sync::Mutex::new([0; 11]);
     let mb = |b: u64| b >> 20;
     let memory = crate::host::host().and_then(|h| h.video_memory());
     let [budget, used, _, shared] = memory.unwrap_or_default();
@@ -205,8 +206,9 @@ fn size_line(physical: u64, commit: u64) {
     // (Local, 2026-11-28) The buffers made ahead (`crate::ahead`,
     // `VICTORY_BUFFERS_AHEAD`): in the card's use above already, as resident.
     let ahead = crate::ahead::census();
-    let now_totals = [kinds[2], kinds[3], full, changed, evicted[4], evicted[5], evicted[2], evicted[3], evicted[8], nulled];
-    let since: [u64; 10] = {
+    let now_totals =
+        [kinds[2], kinds[3], full, changed, evicted[4], evicted[5], evicted[2], evicted[3], evicted[8], nulled, evicted[9]];
+    let since: [u64; 11] = {
         let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
         let since = std::array::from_fn(|i| now_totals[i].saturating_sub(before[i]));
         *before = now_totals;
@@ -233,7 +235,8 @@ fn size_line(physical: u64, commit: u64) {
          refused last pass={refused} passes without room since={full_since} total={full}, uploaded again as changed since={changed_since} \
          total={changed} | idle sweep let go since={let_n} {let_mb} MB, tier {tier} | evict picked total={ev_picked_n} {ev_picked_mb} MB, \
          let go since={ev_n} {ev_mb} MB total={ev_total_n} {ev_total_mb} MB, came back since={back_n} {back_mb} MB total={back_total_n} \
-         {back_total_mb} MB, slots nulled total={ev_slots}, given up total={ev_given_up}; requeue sweep addresses since={swept_since} \
+         {back_total_mb} MB, slots nulled total={ev_slots}, given up total={ev_given_up} (shown by a slot picked by index \
+         since={ev_indexed_since} total={ev_indexed}); requeue sweep addresses since={swept_since} \
          total={swept} | dynamic slots taken={dyn_taken}, given back holding={dyn_holding}, made null on release since={nulled_since} \
          | buffers made ahead in store pc={ahead_pc} card={ahead_card} ({ahead_mb} MB), taken total pc={ahead_pc_taken} \
          card={ahead_card_taken} | census {census_ms:.1} ms",
@@ -301,6 +304,8 @@ fn size_line(physical: u64, commit: u64) {
         back_total_mb = mb(evicted[3]),
         ev_slots = evicted[6],
         ev_given_up = evicted[7],
+        ev_indexed_since = since[10],
+        ev_indexed = evicted[9],
         swept_since = since[8],
         swept = evicted[8],
         dyn_taken = dynamic[1],

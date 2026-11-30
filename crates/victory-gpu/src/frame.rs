@@ -53,6 +53,7 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
+    let interval = interval.max(cap());
     tracing::info!(?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -66,6 +67,33 @@ pub(crate) extern "system" fn set_interval(
         first,
     });
     S_OK
+}
+
+/// (Local, 2026-11-29.) `VICTORY_FPS_CAP=<frames a second>`: the clock ticks
+/// no faster than that, whatever interval the title asks for, so frames begin
+/// at most that often (unset: the title's own interval, 30 a second). For a
+/// frame generator outside the game (the driver's, Lossless Scaling), which
+/// needs an even rate to work from: at 10-17 frames a second the rate moves
+/// with every view, and a cap a little under what a place gives holds it
+/// still. A frame that takes longer than the cap's interval still begins at
+/// once (`wait`), so the cap never slows a frame down, it only waits out the
+/// rest of a fast one.
+fn cap() -> Duration {
+    static CAP: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let fps = std::env::var("VICTORY_FPS_CAP").ok().and_then(|v| v.trim().replace(',', ".").parse::<f64>().ok());
+        match fps {
+            Some(fps) if (1.0..=1000.0).contains(&fps) => {
+                tracing::info!(fps, "frames begin at most this often (VICTORY_FPS_CAP)");
+                Duration::from_secs_f64(1.0 / fps)
+            }
+            Some(_) => {
+                tracing::warn!("VICTORY_FPS_CAP is not a rate between 1 and 1000 frames a second: no cap");
+                Duration::ZERO
+            }
+            None => Duration::ZERO,
+        }
+    })
 }
 
 /// Device method: events are scheduled at every tick.
@@ -105,7 +133,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: SIXTIETH.max(cap()),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();

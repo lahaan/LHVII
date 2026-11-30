@@ -2457,7 +2457,9 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         }
         return merged.len();
     }
-    let mut runs = dword_runs(at, title, merged, 0);
+    // (Local port, 2026-11-30, of nv 260e4461, `VICTORY_WATCH_LEAN`) The same, wide where it can
+    // be. (Only without `VICTORY_SAFE_COPY`, which returns above.)
+    let mut runs = if crate::watch::watch_lean() { word_runs(at, title, merged) } else { dword_runs(at, title, merged, 0) };
     if runs.len() > 64 {
         runs = dword_runs(at, title, merged, 32);
         PUT[3].fetch_add(1, Ordering::Relaxed);
@@ -2689,6 +2691,41 @@ mod merge_tests {
                 }
             }
             assert_eq!(word_runs(0x1000, &now, &was), dword_runs(0x1000, &now, &was, 0), "round {round}");
+        }
+    }
+
+    /// (Local port, 2026-11-30, of nv a296b056 and 260e4461, `VICTORY_WATCH_LEAN`) What
+    /// `Shadow::take` and `put_changed` compare with the wide routine gives the runs they
+    /// found before: a page's piece at any address (whole words or not, where the routine
+    /// falls back) and either order of the two sides.
+    #[test]
+    fn lean_take_runs_are_the_runs_before() {
+        let mut seed = 0x2545_f491u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..2_000 {
+            let n = random() as usize % 4097;
+            let at = 0x7000_0000 + random() as usize % 64;
+            let title: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut held = title.clone();
+            for _ in 0..random() % 40 {
+                if n == 0 {
+                    break;
+                }
+                let from = random() as usize % n;
+                let len = (random() as usize % 300).min(n - from);
+                for b in &mut held[from..from + len] {
+                    *b = if random() % 4 == 0 { *b } else { random() as u8 };
+                }
+            }
+            // `take`: before, `dword_runs(at, held, title, 0)`.
+            assert_eq!(word_runs(at, &title, &held), dword_runs(at, &held, &title, 0), "round {round}");
+            // `put_changed`: before, `dword_runs(at, title, merged, 0)`.
+            assert_eq!(word_runs(at, &held, &title), dword_runs(at, &held, &title, 0), "round {round}");
         }
     }
 
@@ -4404,7 +4441,16 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                // (Local port, 2026-11-30, of nv a296b056, `VICTORY_WATCH_LEAN`) With the wide
+                // compare where it can be: the same runs (the arguments' order does not matter
+                // to them).
+                let runs = if whole {
+                    vec![(0, n)]
+                } else if crate::watch::watch_lean() {
+                    word_runs(at, title, held)
+                } else {
+                    dword_runs(at, held, title, 0)
+                };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);

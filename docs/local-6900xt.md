@@ -446,7 +446,7 @@ it only writes can.
 Upstream's pull request 3615 (hot pages followed by batched write-watch
 askings instead of guard faults, 947 lines of `watch.rs`, open, measured in a
 synthetic test only) aims at what is 5 % of each recording thread here and at
-the guards' lock; not taken yet.
+the guards' lock; it turned out not to apply here (fifth round).
 
 ### nv's frame generation
 
@@ -457,7 +457,7 @@ is crossducking/RAZDA4A-XEN (`D:\LEONIDA\razda`): it answers the title's FSR
 calls with the PC FidelityFX upscaler and feeds frame generation from that
 call. It needs the title's FSR path, not its TAA. A port plan (about 2,100
 lines, in three steps that can each be tested by a script) is at the end of
-`tools\nv-memory-gpu-report.md`. Not started.
+`tools\nv-memory-gpu-report.md`. Done in the fifth round.
 
 ### An accident that did not happen
 
@@ -468,6 +468,261 @@ then started the real game twice and was one line from
 `Remove-Item $root -Recurse -Force`. It was stopped before that line.
 `settings.ps1` now defines functions only when dot-sourced, and agents' briefs
 forbid recursive deletes and starting the launcher.
+
+## Fifth round (night of 2026-11-29): frame generation, a frame cap, the mesh launch on
+
+The owner played 72 minutes on the 28th's settings before this (log
+run-20261129-040227): no crash, median 12.9 fps in the world (10th
+percentile 10.0, 90th 17.4), by scene weight 23.3 fps under 2,000 draws, 16.9
+at 2-4k, 13.7 at 4-6k, 12.0 at 6-8k, 10.2 at 8-10k, 9.6 above. No trend with
+time: free RAM 4.6-7 GB throughout, the placed views' table flat at
+8,200-8,750, host textures about 6 GB. Moving through the world costs about
+15 % more than the scripted runs at the same draws (35-40 MB of copies a
+frame against 26-28 MB). The card's budget for the game fell from 15.6 to
+13.0 GB in the first minutes; eviction never ran. The driver's AFMF gave
+"about 50 %" more frames shown, felt sluggish, with many artifacts; Lossless
+Scaling did better. So: frame generation fed by the title's own motion
+vectors, and a cap for an even base.
+
+### FSR 3 frame generation and the PC FSR upscaler
+
+Ported from crossducking/RAZDA4A-XEN (and nv's signature check and resize
+handling) in worktree p8 by an agent, both off unless asked:
+
+- `VICTORY_FSR_PC=1` (with `VICTORY_UPSCALER=7`): the title's calls into its
+  console FidelityFX loader are answered by AMD's PC upscaler on the host
+  device; the console DLLs are not loaded at all. `external.rs` (360 lines),
+  `victory-hle/src/modules/fidelityfx.rs` (853), `list/thin.rs`
+  `for_external`, `draw.rs` `external_compute`, `run.rs`.
+- `VICTORY_FIDELITYFX_FRAMEGEN=1`: AMD's frame-generation proxy swap chain
+  in the presenter, fed by the depth and motion vectors of the last upscale,
+  the scene plane as the HUD-less colour; presents from the plain list, never
+  sent ahead; idle allocators capped at 1,300 while it is on (`framegen.rs`,
+  1,265 lines with tests).
+- AMD's DLLs (FidelityFX SDK v2.4.0 `signedbin`, from AMD's GitHub) live in
+  `D:\LEONIDA\fidelityfx`, outside the repository, and are loaded only with a
+  valid Authenticode signature whose signer is AMD.
+- The SDK offers this RX 6900 XT **FSR 4.1.2** (and 3.1.6, 2.3.4);
+  `VICTORY_FSR_PC_VERSION=3.1` takes 3.1.6. The agent's tests ran the title's
+  upscale through its own descriptions on this card (all 2,073,600 pixels
+  right, 4.1.2 and 3.1.6) and the proxy on a hidden window (16 frames of ours,
+  16 generated).
+
+The newer save, same camera script and pictures, rendered frame rate over
+the last 200 s (each run reaches somewhat different views):
+
+| Run | Rendered fps (median, 10th, 90th) | Shown |
+|---|---|---|
+| The title's TAA (launcher default) | 13.4, 13.0, 15.6 | same |
+| PC FSR 4.1.2 | 13.6, 13.1, 16.0 | same |
+| PC FSR 4.1.2 + frame generation | 14.5, 11.6, 15.8 | 2x (12.0 → 24.0 per second at the end) |
+| PC FSR 3.1.6 + frame generation | 13.3, 12.8, 15.9 | 2x (13.2 → 26.3) |
+
+Neither the PC upscaler nor frame generation costs rendered frames here (the
+processor is the limit; the card had room). The pictures in a fast turn show
+no dark grid with the PC upscaler (`tools\shots\fg-*.png`); a mid-turn frame
+with generation shows small specks where the railing uncovers the sea.
+
+A 30-minute run of the newer save with `-FrameGen`, the camera turned every
+25 s: rendered median 16.8 (16.4 / 17.0 / 17.1 by thirds; 16.9 without it
+the day before), 29,400 frames generated, about 33 shown a second, no
+failure, command allocators about 1,100, memory and the placed views' table
+flat.
+
+On the other saves with `-FrameGen`: the owner's own (in the house) rendered
+a median of 17 and showed 37.9 a second at the end, no failure. The old route
+rendered a median of 17 against 22.4 with the TAA the same morning; the PC
+upscaler alone gave 22.0 there (heavy scene 21.6 against 22.4), so the cost
+is frame generation's, on this route only. A run to repeat it was stopped
+by Claude Code for low memory before it got far, so it rests on one run. A
+guess to test: frame generation presents from the plain list, never sent
+ahead, and that matters more where frames are short (45 ms here, 60-75 in
+the newer save).
+
+**The owner's first session with it (run-20261129-130435): textures went
+black, and some stayed black.** The log says why. Five minutes in, the
+system's budget for the game fell from 15,569 to 14,299 MB; the launcher had
+set `VICTORY_TEXTURE_ROOM_PERCENT=86` with `-FrameGen` (from the port plan),
+so the line fell to 12,296 MB, 7 MB under what the card held (12,303
+weighed). From then on there was no room: 284,329 slots held back for room
+(textures that stay black), and eviction began: 19,205 copies picked in the
+first 30 s, of which 19,099 were made again within the same 30 s, so it took
+textures still on screen (black, then back). By the end it had picked 67,646
+copies (5.5 GB) and nulled 26,180 slots. The 30-minute scripted run never met
+this: standing in one place it used 8.5 GB of the card. The launcher no
+longer lowers the line with `-FrameGen`; at the usual 90 % (12,869 MB) that
+session would have stayed under it. Eviction's evidence of use is as weak as
+its notes said: in the one real session where it ran, nearly everything it
+took was still in use. If it is seen again, turn it off (`VICTORY_EVICT=0`,
+"Take textures off a full card" in the settings window).
+
+FSR 4.1.2 alone, in the owner's eyes: less jagged than the TAA, a bit
+blotchier. `VICTORY_FSR_PC_VERSION=3.1` gives FSR 3.1.6 instead.
+
+Launcher: `-FsrPc`, `-FrameGen`; the settings window has "AMD FSR 4 (PC
+SDK)" as an upscaler and a "Frame generation (FSR 3)" box. Not the
+launcher's default: how it feels at 12-17 rendered frames is the owner's
+call. Turn AFMF off with it.
+
+### A frame cap
+
+`VICTORY_FPS_CAP=<frames a second>` (`frame.rs` `cap()`): the title's frame
+clock ticks no faster than that, so frames begin at most that often; a slow
+frame still begins at once. For a frame generator outside the game, which
+wants an even base. `-FpsCap`, and a field in the settings window. At 13 the
+newer save held 13.0 in every 5-second line it could reach (11.5 in its
+widest view).
+
+### The mesh launch on
+
+`launch.hlsl` now runs an indirect record over 65,535 groups empty, as the
+clamp runs it (Kelvaroq's build bounded it to 65,535 groups). Compiled with
+the Windows SDK 10.0.22621.0's dxc to `tools\launch.dxil` (4,376 bytes; that
+dxc sets the "UAVs at every stage" flag, which the container test now
+allows). One switch a run, every 8 s: 0.986 and 0.972 on the newer save
+(20-21 cycles), 0.986 on the old route; with the 28th's 0.965 and 0.998,
+1.4-3.5 % shorter frames. The launcher turns it on when its file is there
+(`-Plain` takes it out).
+
+### Measured, left off
+
+- Upstream PR 3615 (hot pages by batched `GetWriteWatch`): does not apply
+  here. This tree never guards write-watched memory (`watch::writes` asks the
+  kernel first, one asking per submission); what faults is view memory of
+  the title's physical pages, which Windows cannot write-watch. The agent left
+  a test proving both (worktree p9).
+- `VICTORY_STORE_BESIDE` (a faulting title store redone through our own view
+  of the page): 0.985 (22 cycles). It decodes the title's instructions; with
+  five tests, not turned on for 1.5 %.
+- `VICTORY_COPY_BESIDE`: 0.996.
+
+## Sixth round (2026-11-30): VIctory-NVIDIA's release of the 29th read, its fixes ported
+
+trustno1-coder/VIctory-NVIDIA merged 490 community pull requests in a day
+(v2026.11.29.01: 1,014 commits since the state this tree had read), then
+shipped three hotfixes for what that broke; its notes say it is slower on
+lower-end PCs. Three agents read the range against this tree
+(`tools\nv2-draw-report.md`, `nv2-memory-report.md`, `nv2-stability-report.md`).
+
+**Not for this tree.** Tables shared by a frame's lists
+(`VICTORY_SHARED_TABLES`, `PARK_TABLES`) share only tables without a constant
+view, which that fork has because NVIDIA caps its heap; here every fresh
+table holds one, so none would qualify. `VICTORY_MEMORY_NO_WAIT` is ray
+tracing's. "Write-watch large XMemAllocDefault allocations" does not touch
+the view memory that faults here. Their bitmap slot allocator and target
+aliasing were turned off again by their own hotfix. Nothing of theirs mentions
+the stop at `+0x1884fb`.
+
+**Ported** by five agents in worktrees q1-q5 (each with unit tests; the GPU
+suite: 433 passed, the 3 known failures; victory-hle 196 passed):
+
+- Fixes, on: an async call's status published before the call is removed,
+  and a queue's termination that cancelled other queues' work (e010bafc,
+  84570e1a); a refused memory commit tried again after spares are freed
+  (b03c8817); a remap with an unknown page no longer unmaps first (6ea4529f,
+  605182c6, and the same fault in our batched scatter path); a null constant
+  buffer view clears the view before it (42fe996e); a released view heap
+  leaves `Memory::heaps` (450e25b8); flights that may write pages land before
+  a page-mapping copy remaps them (e80187fd, `VICTORY_LAND_BEFORE_REMAP=0`
+  for before); two read-back hazards of 1da999c4; a texture read back again
+  after its memory is reused (c8f08560); freed title memory told to renderer
+  port 1 (9927947a, and `title_memory_freeing` asked the port after forgetting
+  the range); two use-after-frees in the queue code (8c8c9a56: a released
+  queue read at its address, fences held by address).
+- **Eviction's rule.** `texture_slots_evict` took a copy whenever its slots
+  and its title texture were its only holders, whatever kind the slots were:
+  that favoured copies shown only by slots picked by index (no trace of use),
+  which is what went black in play. Now a copy is taken only if every slot
+  showing it is a table slot (as that fork's `VICTORY_SLOT_EVICT`); the rest
+  are given up for half an hour so they stop filling the picks. A slot held
+  back for room and an evicted one show grey, not black (not for integer
+  formats). `VICTORY_EVICT=all` is the old rule. The `sizes:` line counts
+  "shown by a slot picked by index".
+- **The title's hang watchdog** (aee4c45a): the write to address 0 at
+  `+0x23cf683` is the title ending itself after 30 s without a heartbeat (met
+  here in a first run that translated every shader at 2 fps). Its quit flag
+  is set when the trap bytes are where they were found;
+  `VICTORY_TITLE_WATCHDOG=1` keeps the title's own. A real hang then lasts
+  until the window is closed.
+- Speed, each off until measured, each flips in a run: `VICTORY_UPLOAD_POOL`
+  (a list's copy sources from a pool, 924911fb), `VICTORY_COMING_AT_SUBMIT`
+  (the wait for the heap pass at submission, not at a list's close, 0a55f7f2,
+  with one more wait than theirs: for passes begun before any of the
+  submission's lists closed), `VICTORY_DYNAMIC_BITS` (free dynamic slots as
+  bits, b60b3e2f, and a list's slots given back in one go), `VICTORY_DRAW_LEAN`
+  (cached heap starts, target handles and barriers on the stack, a per-stage
+  bias mask, target states remembered per host list by epoch),
+  `VICTORY_WATCH_LEAN` (the clean check a word at a time, one retry before
+  `VirtualQuery`, sorted asked-ahead ranges, the AVX2 compare in
+  `Shadow::take`), `VICTORY_REMAP_SAME` (a remap of the same pages left
+  alone, b2dfede2; a line under `victory_hle::remap` counts how often that
+  is). Without a switch, proven equal by tests: the heap pass's ranges packed
+  (bf8f3dc0), the views' maps hashed, `set_targets` without allocations.
+- Frame generation: `VICTORY_FRAMEGEN_AHEAD=1` (its presents sent ahead like
+  plain ones; the colour without the interface comes from a pool of 3 to 8
+  textures, a slot taken again only once a submission begun after its
+  frame's Present has finished), `VICTORY_FRAMEGEN_INTERVAL=0|1`, a re-arm
+  when the proxy shows one frame a present for 90 presents, Alt+Enter off.
+
+**Measured** (the merged build; each run started by hand in the foreground,
+since Claude Code's low-memory guard had stopped two unattended queues while
+the game loaded: the game alone takes 25 of this PC's 32 GB).
+
+Frame generation on the old route, rendered median of the run / of its last
+120 s (22.4 / 22.4 with the TAA):
+
+| Run | Rendered | Per present: waiting for its list, in the proxy's Present |
+|---|---|---|
+| as it was (read now, interval 1) | 19.8 / 19.7 | 4.7 ms, 0.3 ms |
+| `VICTORY_FRAMEGEN_INTERVAL=0` | 20.1 / 20.1 | 4.7 ms, 0.3 ms |
+| `VICTORY_FRAMEGEN_AHEAD=1` | 21.4 / 21.9, 44 shown | 0.0 ms, 0.4 ms |
+
+So the missing frames were the read-now wait, not the sync interval; the
+launcher now sets `VICTORY_FRAMEGEN_AHEAD=1` with `-FrameGen`. The newer save
+with it, 8 minutes in the world, the camera turned every 25 s: rendered
+median 17.7, 36 shown, no failure, 3 colour textures, never more than 1 in
+flight.
+
+Eviction with `VICTORY_TEXTURE_BUDGET_MB=1800` on the newer save (its placed
+textures want 2,340 MB), the camera turned every 15 s:
+
+| Rule | Copies let go | Made again | Slots nulled | What the owner saw |
+|---|---|---|---|---|
+| old (`VICTORY_EVICT=all`) | 24,720 (1,104 MB) | 24,249 (953 MB) | 24,751 | "some things go black" |
+| new | 0 | 0 | 0 | nothing reported |
+
+The new rule gives up every pick (24,453 because a slot picked by index
+shows the copy), so on this title eviction now frees nothing: textures that
+do not fit wait (490,000 to 580,000 slots held back either way), shown grey.
+The remedy for a full card stays what it was: more room (the line), not
+eviction.
+
+One switch a run, every 8 s (on/off frame time; newer save unless said):
+
+| Switch | Result | Decision |
+|---|---|---|
+| `VICTORY_UPLOAD_POOL` | 0.975 (21 cycles); old route: heavy scene 0.959 (13 cycles), streaming 0.861 (3) | launcher default (`-Plain` removes) |
+| `VICTORY_DRAW_LEAN` | 0.990 (22 cycles; 0.990, 0.995, 0.990 by stretch) | off: inside the noise |
+| `VICTORY_COMING_AT_SUBMIT` | 0.992 (22 cycles) | off |
+| `VICTORY_DYNAMIC_BITS` | 1.002 (21 cycles) | off |
+| `VICTORY_WATCH_LEAN` | 1.005 (22 cycles) | off |
+| `VICTORY_REMAP_SAME` | not run: the counter finds 0 same-page remaps in 9,000 calls a 10 s | off |
+
+The packed heap ranges (no switch) show in the log: "their copies' spans and
+refreshes" 1.5 ms a frame, 3.3-3.7 before.
+
+The draws the frame line counts as dropped are, by the diagnostics build's
+own account, "a stage of the ray-tracing structure builder, which is off":
+not missing geometry.
+
+**Trees popping at the end of the old route** (the owner's report): not
+found yet. A burst of the horizon band at full size, three pictures a second
+over the route's last 70 s (`tools\burst.ps1`, `shot-diff.ps1`,
+`shot-strip.ps1`), shows 2-3 % of the band changing between pictures once the
+boat stands, all of it shimmer along the tree line and the boat's bobbing, no
+tree appearing or going. While the boat moves it could not be told from the
+motion. VIctory-NVIDIA's three tree fixes do not apply (two are for 32-lane
+NVIDIA shaders, one restored memory handling this tree never lost).
 
 ## What changed the numbers
 

@@ -33,7 +33,7 @@ while ((Get-Process rustc, cargo, link, cl -ErrorAction SilentlyContinue) -and (
 Start-Sleep 2
 $keys = (20..$KeysUntil | Where-Object { $_ % 4 -eq 0 } | ForEach-Object { "$($_):Enter" }) -join ','
 if ($MoreKeys) { $keys = "$keys,$MoreKeys" }
-if ($Detail -and $More -notmatch 'VICTORY_LOG') { $More = "VICTORY_LOG='victory_gpu::copystat=info,victory_gpu::host=info,victory_gpu::descriptor=info,victory_gpu::queue=info,victory_gpu::ab=info,victory_gpu::residency=info,victory_gpu::list=info,warn'; $More" }
+if ($Detail -and $More -notmatch 'VICTORY_LOG') { $More = "VICTORY_LOG='victory_gpu::copystat=info,victory_gpu::host=info,victory_gpu::descriptor=info,victory_gpu::queue=info,victory_gpu::ab=info,victory_gpu::residency=info,victory_hle::remap=info,victory_gpu::list=info,warn'; $More" }
 # Trials are of the diagnostics build unless a build is named (the launcher's own default is the lean one).
 if ($Switches -notmatch '-Build') { $Switches = "-Build zen2 $Switches" }
 # Injected mouse motion comes with no click: the capture, which a click in the picture begins otherwise, is on from the start.

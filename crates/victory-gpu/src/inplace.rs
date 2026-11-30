@@ -184,16 +184,29 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// (Local, 2026-11-30, from nv 9927947a) Whether anything may be in place at
+/// `at` or above it, renderer port 1's regions included (a quick look, for a
+/// caller that would otherwise ask the system for a range first). With
+/// [`level`] 0 nothing is in place outside port 1's regions.
+pub(crate) fn may_hold_from(at: usize) -> bool {
+    (level() != 0 && STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) != 0)
+        || crate::port::reaches(at)
+}
+
 /// Title memory `[at, at + len)` is about to show something else, or the
 /// title is about to decommit, free or protect it: what is in place there
 /// is let go (the tables forget it; its heap goes when the last list and
-/// slot that hold it do). Called for memory the runtime maps anew; for
-/// the runtime to call before the title's own `VirtualFree` once it takes
-/// that call over.
+/// slot that hold it do). Called for memory the runtime maps anew, and
+/// (2026-11-30) before the title's own `VirtualFree`
+/// (`crate::watch::title_memory_freed`).
 pub fn title_memory_freeing(at: usize, len: usize) {
     // (Local back-port (2026-11-27) of renderer port 1 of
     // avatarmanz/VIctory-7900XTX.) Renderer port 1's regions there: no longer
     // what the title shows.
+    // (2026-11-30: whether they touch the range is asked before they are
+    // forgotten: asked after, the bounds had shrunk past a range that held the
+    // outermost region, and what was in place there stayed.)
+    let ported = crate::port::touches(at, len);
     crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
@@ -202,7 +215,7 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     // outside its regions' bounds, and this is called for every page the
     // title maps or unmaps: the let-go below takes both tables' locks for
     // writing and makes every thread look its copies up again.)
-    if level() == 0 && !crate::port::touches(at, len) {
+    if level() == 0 && !ported {
         return;
     }
     let gone = crate::shadow::in_place_let_go(at as u64, len as u64);

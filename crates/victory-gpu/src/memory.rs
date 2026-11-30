@@ -1070,6 +1070,25 @@ pub(crate) fn ready(
     })
 }
 
+/// (Local, 2026-11-30, from nv 450e25b8, after Marvisak#2234) The host view
+/// heap at `key` (its address) is released: its entry in [`Memory::heaps`]
+/// goes, or the next heap made at that address would take its run of slots
+/// for its own (slots it never took, holding views of the old heap's copies).
+pub(crate) fn release_heap(key: usize) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = guard.as_mut() {
+        m.heaps.remove(&key);
+    }
+}
+
+/// For tests: whether [`Memory::heaps`] has an entry for the host heap at
+/// `key`.
+#[cfg(test)]
+pub(crate) fn has_heap(key: usize) -> bool {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|m| m.heaps.contains_key(&key))
+}
+
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
 /// one thread that stores a structure's compacted size) and when title memory
 /// has them, and the copies to a place of that size.

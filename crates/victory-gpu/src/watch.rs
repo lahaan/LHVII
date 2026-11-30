@@ -340,6 +340,10 @@ struct Journal {
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
+    /// (Local port, 2026-11-30, of nv 03d5f570, `VICTORY_WATCH_LEAN` when they were asked)
+    /// `ahead` is sorted and merged ([`ahead_merged`]), and looked up by halves
+    /// ([`ahead_contains`]).
+    ahead_sorted: bool,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -356,6 +360,7 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     notes: Notes::new(),
     ahead: Vec::new(),
+    ahead_sorted: false,
     ahead_asked: 0,
     kept: false,
 });
@@ -706,6 +711,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    // (Local port, 2026-11-30, of nv 03d5f570, `VICTORY_WATCH_LEAN`) Sorted and merged.
+    let sorted = watch_lean();
+    if sorted {
+        asked = ahead_merged(asked);
+    }
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
         // the number and the ranges, alone (no shared holder with a lower
@@ -715,11 +725,13 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.ahead = asked;
+        j.ahead_sorted = sorted;
         return;
     }
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
+    j.ahead_sorted = sorted;
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.notes.note(page, parts, now);
@@ -951,16 +963,26 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
+    ask_rest_as(ranges, watch_lean());
+}
+
+/// [`ask_rest`]; `lean`: as `VICTORY_WATCH_LEAN` asks.
+fn ask_rest_as(ranges: &[(usize, usize)], lean: bool) {
     let _all = Asking::hold_all();
-    let mut ahead = {
+    let (mut ahead, mut sorted) = {
         let mut j = journal_mut();
-        std::mem::take(&mut j.ahead)
+        (std::mem::take(&mut j.ahead), j.ahead_sorted)
     };
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    // (Local port, 2026-11-30, of nv 03d5f570, `VICTORY_WATCH_LEAN`) In order, each
+    // looked up by halves in what `ask_ahead` asked, and against the last range asked
+    // here (merged as they come, in order: the only one that can hold it), not against
+    // every range asked so far.
+    let mut rest = Vec::new();
     let mut written = Vec::new();
     for &(start, end) in ranges {
         // (With renderer port #6 view memory known as such is left to
@@ -969,12 +991,32 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        if lean {
+            rest.push((first, last));
+        } else if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
             ahead.push((first, last));
+            sorted = false;
         }
+    }
+    if lean {
+        rest.sort_unstable();
+        let mut added: Vec<(usize, usize)> = Vec::new();
+        for (first, last) in rest {
+            let held = ahead_contains(&ahead, sorted, first, last) || added.last().is_some_and(|&(a, b)| a <= first && last <= b);
+            if !held && let Some(pages) = kernel_written(first, last) {
+                written.extend(pages);
+                match added.last_mut() {
+                    Some((_, b)) if first <= *b => *b = (*b).max(last),
+                    _ => added.push((first, last)),
+                }
+            }
+        }
+        ahead.extend(added);
+        ahead = ahead_merged(ahead);
+        sorted = true;
     }
     note_hot(&written);
     // A number of its own, and the one this asking stands under: between
@@ -990,6 +1032,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.ahead_asked = now;
         j.kept = !ahead.is_empty();
         j.ahead = ahead;
+        j.ahead_sorted = sorted;
         return;
     }
     let mut j = journal_mut();
@@ -1000,6 +1043,33 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     }
     j.kept = !ahead.is_empty();
     j.ahead = ahead;
+    j.ahead_sorted = sorted;
+}
+
+/// (Local port, 2026-11-30, of nv 03d5f570) Page ranges sorted, those that overlap or
+/// touch made one: what they hold, page for page, in order.
+fn ahead_merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        match merged.last_mut() {
+            Some((_, end)) if first <= *end => *end = (*end).max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    merged
+}
+
+/// (Local port, 2026-11-30, of nv 03d5f570) Whether the pages `[first, last)` lie in the
+/// ranges asked ahead, `ahead` ([`Journal::ahead`]); `sorted`: sorted and merged
+/// ([`ahead_merged`]), so looked up by halves. Merged, a range that lies across two that
+/// touch is in them, as its pages are; else in one of them, as before.
+fn ahead_contains(ahead: &[(usize, usize)], sorted: bool, first: usize, last: usize) -> bool {
+    if !sorted || ahead.len() <= 8 {
+        return ahead.iter().any(|&(a, b)| a <= first && last <= b);
+    }
+    let i = ahead.partition_point(|&(a, _)| a <= first);
+    i > 0 && last <= ahead[i - 1].1
 }
 
 /// The submission the asking that stands was made for ahead of its preparing
@@ -1110,7 +1180,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, j.notes.range(first, last)))
+    ahead_contains(&j.ahead, j.ahead_sorted, first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1123,7 +1193,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, j.ahead_sorted, first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in). (Local back-port (2026-11-27) of
@@ -1250,7 +1320,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_contains(&j.ahead, j.ahead_sorted, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -2133,6 +2203,35 @@ impl Blocks {
     fn len(&self) -> usize {
         self.0.count()
     }
+
+    /// (Local port, 2026-11-30, of nv 20c5818d) Whether every block of `[first, last)` is
+    /// there, as `range(first..last).count() == last - first` says, a word at a time: [`guard`]
+    /// asks it of every range under the guards' lock, some 150,000 blocks a frame there.
+    fn all(&self, first: usize, last: usize) -> bool {
+        let mut at = first / 64 * 64;
+        while at < last {
+            let wanted = in_word(at, first, last);
+            if self.word(at / 64) & wanted != wanted {
+                return false;
+            }
+            at += 64;
+        }
+        true
+    }
+}
+
+/// Whether the write guards take the shorter ways (`VICTORY_WATCH_LEAN=1`; off unless set;
+/// with `VICTORY_AB` naming it, on and off while the title runs). (Local port, 2026-11-30,
+/// of nv 20c5818d, 7fcac7f1's second part, 03d5f570's sorted asked-ahead ranges, a296b056
+/// and 260e4461.) [`guard`]'s "all clean" a word at a time ([`Blocks::all`]); a faulted
+/// write to a block no longer guarded made again once before Windows is asked ([`again`]);
+/// the ranges asked ahead kept sorted and merged, and looked up by halves
+/// ([`ahead_contains`]); the compare of a refresh's pages and of what shaders wrote back
+/// with the wide routine (`shadow::word_runs`). Each answers as what it replaces, but for
+/// the write made again (a block read-only for another reason faults once more) and a range
+/// that lies across two asked ahead that touch (held now, as its pages are).
+pub(crate) fn watch_lean() -> bool {
+    crate::draw::asked_switch!("VICTORY_WATCH_LEAN") != 0
 }
 
 /// Of the 64 blocks from `at` on, those in `[from, to)`, a bit each.
@@ -2628,8 +2727,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
+        // (`VICTORY_WATCH_LEAN`: a word at a time, [`Blocks::all`].)
+        let lean = watch_lean();
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            let clean = if lean { g.clean.all(first, last) } else { g.clean.range(first..last).count() == last - first };
+            if clean && !BESIDE.any(first, last) {
                 return None;
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
@@ -3620,6 +3722,17 @@ pub fn title_memory_freed(at: usize, len: usize) {
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
+    // (Local, 2026-11-30, from nv 9927947a) What is in place there
+    // (`crate::inplace`, renderer port 1's regions among it) is let go too:
+    // only a remap told it, so after a free a region opened on the old memory
+    // still answered for the address. (Its heap goes when the last list and
+    // slot that hold it do.)
+    if crate::inplace::may_hold_from(at) {
+        let bytes = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        if bytes != 0 {
+            crate::inplace::title_memory_freeing(at, bytes);
+        }
+    }
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -3783,9 +3896,12 @@ pub(crate) fn install() {
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
-        // other reason).
-        for _ in 0..3 {
-            if !PROTECTED.any(block, block + 1) && writable(at) {
+        // other reason). (Local port, 2026-11-30, of nv 7fcac7f1's second part,
+        // `VICTORY_WATCH_LEAN`: guarded no more, the title's write is made again
+        // once before Windows is asked, [`again`].)
+        let lean = watch_lean();
+        for n in 0..3 {
+            if !PROTECTED.any(block, block + 1) && ((n == 0 && lean && ours.is_none() && again(at, 1)) || writable(at)) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -3826,10 +3942,41 @@ pub(crate) fn install() {
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
+    // (The switch read here first: not for the first time in a handler.)
+    let _ = watch_lean();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
     });
+}
+
+thread_local! {
+    /// (Local port, 2026-11-30, of nv 7fcac7f1) The address this thread's last write fault
+    /// was sent back to with no question to Windows ([`again`]), how often in a row, and when.
+    static AGAIN: std::cell::Cell<(usize, u32, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, 0, None)) };
+}
+
+/// (Local port, 2026-11-30, of nv 7fcac7f1, `VICTORY_WATCH_LEAN`) Whether this thread's write
+/// to `at`, which faulted in a block our bits say is not guarded (opened by another thread
+/// since), is made again with no question to Windows (`VirtualQuery`, which waits for the
+/// address space's lock behind whoever changes a protection): `most` times in a row for one
+/// address, each within a millisecond of the one before; then false, and the caller asks, as
+/// before. Memory read-only for another reason than ours faults that many times more.
+fn again(at: usize, most: u32) -> bool {
+    again_at(at, most, std::time::Instant::now())
+}
+
+fn again_at(at: usize, most: u32, now: std::time::Instant) -> bool {
+    const NEAR: std::time::Duration = std::time::Duration::from_millis(1);
+    let (last, times, when) = AGAIN.get();
+    let recent = last == at && when.is_some_and(|w| now.saturating_duration_since(w) < NEAR);
+    let times = if recent { times } else { 0 };
+    if times >= most {
+        AGAIN.set((at, times, Some(now)));
+        return false;
+    }
+    AGAIN.set((at, times + 1, Some(now)));
+    true
 }
 
 /// Whether `at` is committed read-write memory now.
@@ -3879,6 +4026,156 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// (Local, 2026-11-30) A generator for the tests of `VICTORY_WATCH_LEAN`.
+    fn lean_random(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 11) as usize % n.max(1)
+    }
+
+    /// (Local port, 2026-11-30, of nv 20c5818d) `Blocks::all` answers as counting the range
+    /// block by block did, across words and pieces.
+    #[test]
+    fn lean_blocks_all_is_the_count_of_the_range() {
+        let set = Blocks::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let ends = [0, 63, 64, 1000, Blocks::IN_PIECE - 70, Blocks::IN_PIECE, 2 * Blocks::IN_PIECE - 100];
+        for round in 0..400 {
+            let start = ends[lean_random(&mut seed, ends.len())] + lean_random(&mut seed, 50);
+            let len = lean_random(&mut seed, 600);
+            let holes = if round % 3 == 0 { 0 } else { 1 + lean_random(&mut seed, 60) };
+            for block in start..start + len {
+                if holes == 0 || lean_random(&mut seed, holes) != 0 {
+                    set.insert(block);
+                }
+            }
+            for _ in 0..200 {
+                let a = start.saturating_sub(70) + lean_random(&mut seed, len + 140);
+                let b = a + lean_random(&mut seed, 700);
+                assert_eq!(set.all(a, b), set.range(a..b).count() == b - a, "round {round}, [{a}, {b})");
+            }
+            for block in start..start + len {
+                set.remove(block);
+            }
+        }
+        assert!(set.all(5, 5) && !set.all(5, 6));
+    }
+
+    /// (Local port, 2026-11-30, of nv 7fcac7f1) A faulted write is made again with no
+    /// question `most` times in a row for one address within a millisecond, then asked
+    /// about; another address, or a pause, starts again; each thread counts its own.
+    #[test]
+    fn lean_fault_again_caps_rapid_retries() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let (a, b) = (0x1000_0000usize, 0x1000_1000usize);
+        assert!(again_at(a, 2, t0));
+        assert!(again_at(a, 2, t0 + Duration::from_micros(200)));
+        assert!(!again_at(a, 2, t0 + Duration::from_micros(400)));
+        assert!(!again_at(a, 2, t0 + Duration::from_micros(900)), "still in a row");
+        assert!(again_at(a, 2, t0 + Duration::from_millis(3)), "after a pause");
+        assert!(again_at(b, 1, t0 + Duration::from_millis(3)));
+        assert!(!again_at(b, 1, t0 + Duration::from_millis(3)));
+        std::thread::spawn(move || {
+            assert!(again_at(b, 1, t0 + Duration::from_millis(3)));
+            assert!(!again_at(b, 1, t0 + Duration::from_millis(3)));
+        })
+        .join()
+        .expect("ran");
+        assert!(!again_at(b, 1, t0 + Duration::from_millis(3)));
+    }
+
+    /// (Local port, 2026-11-30, of nv 03d5f570) The ranges asked ahead, merged, hold the
+    /// pages of those asked, sorted and apart; looked up by halves or one by one they hold a
+    /// range when its pages were all asked, which every range held by one of those asked is.
+    #[test]
+    fn lean_ahead_contains_is_the_pages_asked() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..400 {
+            let raw: Vec<(usize, usize)> = (0..lean_random(&mut seed, 40))
+                .map(|_| {
+                    let a = lean_random(&mut seed, 400);
+                    (a, a + 1 + lean_random(&mut seed, 20))
+                })
+                .collect();
+            let merged = ahead_merged(raw.clone());
+            assert!(merged.windows(2).all(|w| w[0].1 < w[1].0), "round {round}: {merged:?}");
+            let pages: BTreeSet<usize> = raw.iter().flat_map(|&(a, b)| a..b).collect();
+            assert_eq!(merged.iter().flat_map(|&(a, b)| a..b).collect::<BTreeSet<_>>(), pages);
+            for _ in 0..300 {
+                let first = lean_random(&mut seed, 430);
+                let last = first + lean_random(&mut seed, 30);
+                let all = if first < last {
+                    (first..last).all(|p| pages.contains(&p))
+                } else {
+                    merged.iter().any(|&(a, b)| a <= first && first <= b)
+                };
+                assert_eq!(ahead_contains(&merged, true, first, last), all, "round {round}, [{first}, {last})");
+                assert_eq!(ahead_contains(&merged, false, first, last), all);
+                let one = raw.iter().any(|&(a, b)| a <= first && last <= b);
+                assert_eq!(ahead_contains(&raw, false, first, last), one);
+                assert!(!one || all);
+            }
+        }
+    }
+
+    /// (Local port, 2026-11-30, of nv 03d5f570) `ask_rest` with the ranges in order and
+    /// merged finds what it found before: after it every range is held, and the pages its
+    /// asking found written in each are those written, either way, round after round.
+    #[test]
+    fn lean_ask_rest_finds_what_the_old_way_found() {
+        const PAGES: usize = 64;
+        // SAFETY: fresh write-watched allocations, freed at the end.
+        let [p, q] = [0; 2].map(|_| unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize);
+        assert!(p != 0 && q != 0);
+        let mut seed = 0x853c_49e6_748f_ea9bu64;
+        let ranges: Vec<(usize, usize)> = (0..80)
+            .map(|_| {
+                let base = [p, q][lean_random(&mut seed, 2)];
+                let first = lean_random(&mut seed, PAGES);
+                let n = 1 + lean_random(&mut seed, (PAGES - first).min(12));
+                (base + first * PAGE + lean_random(&mut seed, 100), base + (first + n) * PAGE - lean_random(&mut seed, 100))
+            })
+            .collect();
+        for (round, lean) in [false, true, true, false, true, false].into_iter().enumerate() {
+            let written: BTreeSet<usize> =
+                (0..12).map(|_| [p, q][lean_random(&mut seed, 2)] / PAGE + lean_random(&mut seed, PAGES)).collect();
+            // (Other tests end the asking that stands at any time: then the round again;
+            // in the whole suite that took more than 100 rounds once, so with a rest.)
+            let answers = (0..5000)
+                .find_map(|again| {
+                    if again > 50 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    for &page in &written {
+                        // SAFETY: committed pages of ours.
+                        unsafe { ((page * PAGE + 8) as *mut u8).write_volatile(round as u8) };
+                    }
+                    ask_once_end();
+                    ask_ahead_done();
+                    let before = next_asking();
+                    ask_rest_as(&ranges, lean);
+                    let answers: Option<Vec<_>> = ranges.iter().map(|&(start, end)| asked(start, end)).collect();
+                    ask_once_end();
+                    Some(answers?.into_iter().map(move |(_, notes)| (before, notes)).collect::<Vec<_>>())
+                })
+                .expect("held");
+            for (&(start, end), (before, notes)) in ranges.iter().zip(answers) {
+                let found: BTreeSet<usize> = notes.iter().filter(|n| n.1 > before).map(|n| n.0).collect();
+                let wanted: BTreeSet<usize> = written.range(start / PAGE..end.div_ceil(PAGE)).copied().collect();
+                assert_eq!(found, wanted, "round {round} (lean {lean}), [{start:#x}, {end:#x})");
+            }
+        }
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(q as *mut _, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

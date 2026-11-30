@@ -322,6 +322,12 @@ pub(crate) fn forget(at: usize, len: usize) {
     bounds(&regions);
 }
 
+/// (Local, 2026-11-30, after nv 9927947a's `holds_any`) Whether a region may
+/// lie at `at` or above it (a quick look; none: no).
+pub(crate) fn reaches(at: usize) -> bool {
+    (at as u64) < BOUNDS[1].load(Ordering::Relaxed)
+}
+
 /// Whether `[at, at + len)` touches ported memory (a quick look).
 pub(crate) fn touches(at: usize, len: usize) -> bool {
     let hi = BOUNDS[1].load(Ordering::Relaxed);
