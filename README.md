@@ -26,8 +26,9 @@ recorded in [docs/local-6900xt.md](docs/local-6900xt.md).
 | Interior (7,000-9,000 draws) | | 10-13 | 12.5-16 |
 | Memory | 28-30 GB private | 25 GB private, 11-12 GB VRAM | same |
 
-A 30-minute scripted run in the open world held 16.9 fps throughout. With 32 GB
-of RAM a page file of 48-64 GB is needed.
+A 30-minute scripted run in the open world held 16.9 fps throughout; with
+FSR 3 frame generation (`-FrameGen`) it renders 17-18 and shows about 36, and
+the test route renders 21.4 and shows 44. With 32 GB of RAM a page file of 48-64 GB is needed.
 
 **What limits performance.** The CPU; the GPU is 30-55 % busy. With nothing
 drawn (`VICTORY_NO_DRAWS=1`) the open world runs at the title's 30 fps cap with
@@ -53,19 +54,35 @@ measured defaults; `-Plain` turns the recent additions off.
   source and destination are not aligned alike.
 - Draw-table caches, fewer texture hashes, pooled read-back buffers, a build
   without diagnostics (`--profile lean`).
+- Indirect mesh draws launched by an amplification shader instead of a clamp
+  pass (`VICTORY_MESH_LAUNCH`): 1.5-3.5 % shorter frames.
+- A list's upload buffers taken from a pool (`VICTORY_UPLOAD_POOL`): 2.5-4 %
+  shorter frames.
 
 **Stability and memory**
 - Live command allocators kept under the AMD driver's limit of 2,048, past
   which the device is removed (0x887A0007).
 - The placed-view table bounded; it grew without limit after about 30 minutes.
-- Textures evicted from a full card (`VICTORY_EVICT`); card and RAM use logged every 30 s.
+- Textures evicted from a full card (`VICTORY_EVICT`) only when nothing a
+  shader could still read shows them; card and RAM use logged every 30 s.
 - Fixes for page-number reuse, raw view bounds, dynamic descriptor slots,
   fence waits after a device loss, aliased-texture lifetime, region copies
   within one texture, and the profiler's stack walk.
+- From VIctory-NVIDIA's release of 2026-11-29: async call and task queue
+  races, remaps that left holes, a refused memory commit retried, copy-backs
+  landed before their pages are remapped, two use-after-frees in the queue
+  code, freed memory reported to renderer port 1, and the title's 30-second
+  hang watchdog switched off (`VICTORY_TITLE_WATCHDOG=1` keeps it).
 
 **Rendering**
 - The title's TAA instead of the console FSR build (`VICTORY_UPSCALER=6`),
   which shows a dark grid and ghosting while the camera moves.
+- Or the title's FSR calls served by AMD's PC FidelityFX SDK (`-FsrPc`,
+  `VICTORY_FSR_PC`): FSR 4.1.2 on this card, no grid, same frame rate as TAA.
+- FSR 3 frame generation fed by the title's depth and motion vectors
+  (`-FrameGen`, `VICTORY_FIDELITYFX_FRAMEGEN`): twice the frames shown for
+  about 3 % of the rendered ones (its presents are sent ahead like plain
+  ones, `VICTORY_FRAMEGEN_AHEAD`). Off by default.
 - Light probes refreshed and their violet artifacts filtered
   (`VICTORY_ACTIVATE_RAYS`, `VICTORY_AMBIENT_VIOLET`): fixes magenta foliage at night.
 - Indoor light held through camera turns (`VICTORY_AMBIENT_HOLD`), UAV clears,
@@ -77,16 +94,21 @@ measured defaults; `-Plain` turns the recent additions off.
   Extra key bindings (`VICTORY_PAD_KEYS`).
 - Borderless full screen (`-Fullscreen`) for AMD Fluid Motion Frames; add
   `victory.exe` in AMD Software, not the title's exe.
+- A frame-rate cap (`-FpsCap`, `VICTORY_FPS_CAP`) for an even base under an
+  external frame generator such as Lossless Scaling.
 - A settings window (`Settings.cmd`).
 
-**Available, off by default**
-- `VICTORY_MESH_LAUNCH`: indirect mesh draws launched by an amplification
-  shader instead of a CPU clamp pass; +3.5 % in the open world.
-- `VICTORY_NO_DRAWS` and `VICTORY_TABLE_SHAPES`: measurement modes.
+**Measurement modes**
+- `VICTORY_NO_DRAWS` and `VICTORY_TABLE_SHAPES`.
 
 Measured without gain here: `VICTORY_THIN`, renderer ports 2 and 6, the table
 memo, resizable-BAR uploads, PGO, thread affinity layouts, texture-pass time
-caps, raised helper-thread priority, tearing presents.
+caps, raised helper-thread priority, tearing presents, redoing faulting stores
+or copies beside the write guards, and from VIctory-NVIDIA's release: the wait
+for the heap pass moved to submission, a bitset for free descriptor slots,
+per-draw and write-guard micro changes (each within 1 %). Upstream PR 3615 (hot pages by
+`GetWriteWatch`) does not apply: this tree already uses write watches where
+Windows allows them.
 
 ### What moved the numbers
 
@@ -103,6 +125,7 @@ caps, raised helper-thread priority, tearing presents.
 | Touched-copy list for card copies | light scene 15.0 → 16.9 fps |
 | Title's TAA instead of console FSR | median 15.7-16.2 → 16.7; 11 % less CPU per frame |
 | Lean build | +1-2 fps |
+| Mesh launch on the GPU | 1.5-3.5 % shorter frames |
 
 ## Known issues
 
@@ -113,11 +136,18 @@ caps, raised helper-thread priority, tearing presents.
   VRAM budget while other programs hold VRAM; textures then load late.
   Restarting the game or closing other programs helps.
 - The console FSR path (`VICTORY_UPSCALER=7`) shows a dark grid and ghosting in motion.
-- Texture eviction has not yet triggered in a real session.
+- On a full card textures wait (shown grey) instead of being evicted: on this
+  title nearly every texture is reachable by a shader that leaves no trace of
+  use, so eviction finds nothing it may take. The old rule (`VICTORY_EVICT=all`)
+  frees memory but blacks out textures in view.
+- Trees are reported to pop in and out near the end of the test route; not
+  reproduced in captures yet.
 - `VICTORY_AMBIENT_HOLD` leaves a dark room too bright for a few seconds after
   a cut from a bright scene.
 - The first run of a new build re-translates every shader (about 30 s at 2 fps).
-- `VICTORY_MESH_LAUNCH` caps oversized indirect records instead of dropping them.
+- Frame generation from 12-17 rendered frames adds a frame of latency and
+  shows small artifacts where objects uncover the background; AFMF must be
+  off with it.
 - Soft views together with renderer port 6 are untested.
 - About 1.1 GB of VRAM holds duplicate copies of memory the title describes twice.
 - The title does not exit when its window is closed.
@@ -129,7 +159,6 @@ caps, raised helper-thread priority, tearing presents.
 - A unified memory model (title memory owned by the GPU, moved on CPU
   access). CPU reads from VRAM measured 850 ns each and uncached, so only
   write-only data can live there directly.
-- FSR 3 frame generation fed by the title's FSR call, as in RAZDA4A-XEN.
 
 ## Running it
 
@@ -142,15 +171,23 @@ copy local\settings.ps1 ..; copy local\Settings.cmd ..; copy local\Play.cmd ..
 ..\play.ps1                    # Series S, the measured settings
 ..\Settings.cmd                # settings window; Play.cmd starts with the saved choices
 ..\play.ps1 -Fullscreen        # borderless full screen
+..\play.ps1 -FrameGen          # PC FSR 4 upscaling + FSR 3 frame generation (AMD's DLLs needed, below)
+..\play.ps1 -FsrPc             # PC FSR 4 upscaling only
+..\play.ps1 -FpsCap 13         # frames begin at most 13 times a second
 ..\play.ps1 -Plain             # without the recent additions
 ..\play.ps1 -RayTracing        # the title's ray-traced lighting (about 15 % slower)
 ..\play.ps1 -More @{VICTORY_MOUSE='off'}     # no mouse look
 ```
 
-- `VICTORY_MESH_LAUNCH=1` needs `launch.hlsl` compiled
-  (`dxc -T as_6_6 -E main -Fo launch.dxil launch.hlsl`) and placed beside
-  `victory.exe` or named by `VICTORY_MESH_LAUNCH_CODE`; the repository holds
-  no compiled code.
+- The mesh launch needs `launch.hlsl` compiled
+  (`dxc -T as_6_6 -E main -Fo launch.dxil launch.hlsl`) and placed in
+  `..\tools` (the launcher then turns it on), beside `victory.exe`, or named
+  by `VICTORY_MESH_LAUNCH_CODE`; the repository holds no compiled code.
+- `-FsrPc` and `-FrameGen` need AMD's signed `amd_fidelityfx_loader_dx12.dll`,
+  `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`
+  from the [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+  v2.4.0 (`Kits/FidelityFX/signedbin`) in `..\fidelityfx`, under AMD's licence.
+  They load only with a valid AMD signature.
 - Logs go to `%LOCALAPPDATA%\victory\logs` (the newest ten are kept), with the
   frame rate every 5 s and card and RAM use every 30 s.
 - The launcher expects this checkout as `cool_fox-main` and the game dump as
@@ -311,6 +348,8 @@ LHVII takes code and findings from these projects. Thanks to their authors.
   and the ambient light estimate.
 - [DexNom/VIctory](https://github.com/DexNom/VIctory): its renderer and memory
   handling, studied for the upscaler and VRAM work.
+- [RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN) by crossducking:
+  the PC FidelityFX upscaler serving the title and FSR 3 frame generation.
 - [Kelvaroq](https://github.com/stellarr-studio/kelvaroq) by Stellarr Studio:
   the mesh launch on the GPU, the no-draw mode, the region copy and parallel
   compare fixes.
